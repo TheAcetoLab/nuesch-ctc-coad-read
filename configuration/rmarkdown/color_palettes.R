@@ -92,6 +92,18 @@ get_palette <- function(palette_name) {
          uclust = c(
            `1` = "#E69F00",
            `2` = "#56B4E9"
+         ),
+         uclust_prjna = c(
+           `1` = "grey20",
+           `2` = "grey50",
+           `3` = "grey80",
+           `Cluster 1` = "grey20",
+           `Cluster 2` = "grey50",
+           `Cluster 3` = "grey80",
+           `4` = "grey30",
+           `5` = "grey70",
+           `Cluster 3` = "grey30",
+           `Cluster 4` = "grey70"
          )
   )
 }

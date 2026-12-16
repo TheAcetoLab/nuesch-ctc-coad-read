@@ -1,0 +1,1463 @@
+#+title : RNA-seq pipeline with disambiguation and variant calling
+#+compilation : org_eval [OR-FILE-NAME] or emacs -Q --batch -l org --eval '(org-babel-tangle-file "[OR-FILE-NAME]")'
+#+PROPERTY: header-args :tangle "pipelines/rnaseq_star_disambiguate_featurecounts_varcall_pe/run.sh"
+
+
+* Description
+
+Run RNA-seq data through QC pipeline, STAR mapping and counts with featurecounts
+
+Running GATK short variant discovery (SNP + Indels):
+  - https://training.nextflow.io/hands_on/02_workflow
+  - https://gatk.broadinstitute.org/hc/en-us/articles/360035531192-RNAseq-short-variant-discovery-SNPs-Indels-
+
+
+* Setup variables and directories
+#+name: setup_env
+#+begin_src sh :session sh_metadata :results output silent :comments org :shebang "#!/bin/bash"
+  FASTQLIST=./rawdata/fastq.tsv
+  SAMPLE_ANNOT=./rawdata/samples.csv
+  DONOR_ANNOT=./rawdata/donor.csv
+  PIPELINE=rnaseq_star_disambiguate_featurecounts_varcall_pe
+  BIOINFORMATICS_DIR=/Bioinformatics
+#+end_src
+
+
+* Setup modules
+#+name: setup_modules
+#+begin_src sh :session sh_metadata :results output silent :comments org :shebang "#!/bin/bash"
+  BOWTIE2_ML='stack/2024-06  bowtie2/2.5.1-u2j3omo'
+  FASTQC_ML='stack/2024-06  jdk/8u141-b15 fastqc/0.12.1'
+  TRIMGALORE_ML='stack/2024-06 trimgalore/0.6.10 fastqc/0.12.1'
+  KRAKEN_ML='stack/2024-06  kraken2/2.1.2'
+  STAR_VS=2.7.10b
+  STAR_ML='stack/2024-06  star/2.7.10b samtools/1.17 zlib-ng/2.1.4-klffdji'
+  SAMTOOLS_ML='stack/2024-06 samtools/1.17'
+  SUBREAD_ML='stack/2024-06  subread/2.0.6'
+  R_ML='stack/2024-06 r/4.4.0'
+  PYTHON_ML='stack/2024-06  python/3.11.6'
+  RSeQC_REQ='stack/2024-06  python/3.11.6 samtools/1.17 r/4.4.0 py-numpy/1.26.1-fx2bhmd'
+  RSeQC=${BIOINFORMATICS_DIR}/Apps/RSeQC/5.0.1/scripts
+  FASTQSCREEN=${BIOINFORMATICS_DIR}/Apps/fastq-screen/0.15.3/fastq_screen
+  DISAMBIGUATE=${BIOINFORMATICS_DIR}/Apps/disambiguate/disambiguate
+  MULTIQC_ENV='~/venv/multiqc_1.23'
+  CURL_ML='curl/8.4.0-s6dtj75'
+  GATK_ML='stack/2024-06 gatk/4.4.0.0'
+  PICARD_ML='stack/2024-06 picard/2.26.2'
+  JAGS_ML='stack/2024-06 jags/4.3.2'
+  JAVA_ML='stack/2024-06 openjdk/21.0.3_9'
+  SNPEFF=${BIOINFORMATICS_DIR}/Apps/SnpEff/5.4c/snpEff.jar
+  SNPSIFT=${BIOINFORMATICS_DIR}/Apps/SnpEff/5.4c/SnpSift.jar
+  SNPEFF_SCRIPTS=${BIOINFORMATICS_DIR}/Apps/SnpEff/5.4c/scripts/_OLD
+  HTSLIB_ML='stack/.2024-06-silent gcc/12.2.0 htslib/1.22.1'
+#+end_src
+
+
+
+* Pipeline configuration
+#+name: setup_modules
+#+begin_src sh :session sh_metadata :results output silent :comments org :shebang "#!/bin/bash"
+  FASTQSCREEN_SUBSET=100000
+  FASTQSCREEN_CONF=${BIOINFORMATICS_DIR}/Pipelines/configuration/fastq_screen/variousSpecies_rRNA_silva138.1_DNA_mm_hs.conf
+  MULTIQC_CONF=${BIOINFORMATICS_DIR}/Pipelines/configuration/multiqc/multiqc_config.yaml
+  KRAKEN2_DB_PATH=${BIOINFORMATICS_DIR}/Databases/kraken2/minikraken2_v2_8GB_201904_UPDATE
+  PIPELINE_UTILS=${BIOINFORMATICS_DIR}/Pipelines/code/utils
+
+  READ_LENGTH=100
+
+  ORGANISM_1=Homo_sapiens
+  GENOMEBUILD_1=GRCh38
+  STAR_INDEX_1=${BIOINFORMATICS_DIR}/Genomes/$ORGANISM_1/$GENOMEBUILD_1/Sequence/Indexes/STAR/$STAR_VS
+  GENCODE_VS_1=release_44
+  GTF_1=${BIOINFORMATICS_DIR}/Genomes/$ORGANISM_1/$GENOMEBUILD_1/Annotation/gencode/$GENCODE_VS_1/genes/genes.gtf
+  GTF_BED_1=${BIOINFORMATICS_DIR}/Genomes/$ORGANISM_1/$GENOMEBUILD_1/Annotation/gencode/$GENCODE_VS_1/genes/genes.bed
+  GENOME_REF=${BIOINFORMATICS_DIR}/Genomes/$ORGANISM_1/$GENOMEBUILD_1/Sequence/WholeGenomeFasta/genome.fa
+  GATKbundle=${BIOINFORMATICS_DIR}/Resources/gatk/resource_bundle/$GENOMEBUILD_1/v0
+  
+
+
+  ORGANISM_2=Mus_musculus
+  GENOMEBUILD_2=GRCm39
+  STAR_INDEX_2=${BIOINFORMATICS_DIR}/Genomes/$ORGANISM_2/$GENOMEBUILD_2/Sequence/Indexes/STAR/$STAR_VS
+  GENCODE_VS_2=release_M35
+  GTF_2=${BIOINFORMATICS_DIR}/Genomes/$ORGANISM_2/$GENOMEBUILD_2/Annotation/gencode/$GENCODE_VS_2/genes/genes.gtf
+  GTF_BED_2=${BIOINFORMATICS_DIR}/Genomes/$ORGANISM_2/$GENOMEBUILD_2/Annotation/gencode/$GENCODE_VS_2/genes/genes.bed
+
+  SNPEFF_CONF=${BIOINFORMATICS_DIR}/Pipelines/configuration/snpEff/snpEff.config
+  SNPEFF_DB=GRCh38.mane.1.0.refseq
+  DBSNP_VCF=${BIOINFORMATICS_DIR}/Databases/dbSNP/human_9606_b151_GRCh38p7/common_all_20180418.vcf.gz
+  COSMIC_VCF=${BIOINFORMATICS_DIR}/Databases/COSMIC/grch38/v98/Cosmic_GenomeScreensMutant_MutantCensus.vcf.gz
+
+  HBADGER_SNP=${BIOINFORMATICS_DIR}/Databases/ExAC/ExAC.r1.sites.vep.pass_af10.hg38.UCSC.rowRanges.rds
+#+end_src
+
+
+* Prepare folder structure
+#+name: setup_dir_strc
+#+begin_src sh :session sh_metadata :results output silent :comments org :shebang "#!/bin/bash"
+  mkdir -p fastq_screen
+  mkdir -p kraken2
+  mkdir -p fastqc_raw
+  mkdir -p trim_galore
+  mkdir -p fastqc_trimmed
+  mkdir -p star/$GENOMEBUILD_1
+  mkdir -p star/$GENOMEBUILD_2
+  mkdir -p disambiguate
+  mkdir -p rseqc/$GENOMEBUILD_1
+  mkdir -p rseqc/$GENOMEBUILD_2
+  mkdir -p featureCounts/$GENOMEBUILD_1
+  mkdir -p featureCounts/$GENOMEBUILD_2
+  mkdir -p multiqc/fastqc_raw
+  mkdir -p multiqc/fastq_processed
+  mkdir -p multiqc/mapping_$GENOMEBUILD_1
+  mkdir -p multiqc/mapping_$GENOMEBUILD_2
+  mkdir -p summarizedExperiment
+  mkdir -p gatk_process_bam
+  mkdir -p haplotype_caller
+  mkdir -p honeyBadger_snpMats
+#+end_src
+
+
+* Create script to generate SE
+#+name: generate_se
+#+begin_src R :session sh_metadata :results output silent :shebang "#!/usr/bin/env Rscript" :tangle pipelines/rnaseq_star_disambiguate_featurecounts_varcall_pe/generate_se.R
+  args <- commandArgs(trailingOnly=TRUE)
+  library(tidyverse)
+  library(foreach)
+  library(DropletUtils)
+  library(rtracklayer)
+  library(scuttle)
+  library(parallel)
+  library(doParallel)
+
+  counts_dir <- args[1]
+  feature_level <- args[2] # val : gene, transcript, exon
+  sample_annot_file <- args[3]
+  gtf_file <- args[4]
+  multiqc_path_1 <- args[5]
+  multiqc_path_2 <- args[6]
+  n_cpu <- as.numeric(args[7])
+  output_file <- args[8]
+
+  # Load sample annotation
+  sample_annot <- read_csv(sample_annot_file, show_col_types = FALSE) %>%
+    mutate(sample_alias2 = sample_alias) %>%
+    column_to_rownames('sample_alias2')
+
+
+  # Split additional fields
+  x <- str_split(sample_annot$additional_fields, ";")
+
+  all_add_fields <- foreach(y = x, .combine = c) %do% {
+    res <- str_split(y, "=", simplify = T)
+    res[,1]
+  } %>% unique %>% na.omit
+
+  add_fields <- foreach(y = x, .combine = rbind) %do% {
+    y_split <- str_split(y, "=", simplify = T)
+    if(ncol(y_split) == 1) {
+      rep(NA, length(all_add_fields)) %>% set_names(all_add_fields)
+    } else {
+      res <- y_split %>%
+        data.frame %>%
+        set_names(c('var', 'value')) %>%
+        full_join(data.frame(var = all_add_fields))
+      res <- res$value %>% set_names(res$var)
+      res[all_add_fields]
+    }
+  }
+
+  sample_annot <- cbind(sample_annot, add_fields)
+
+
+  # Metadata.
+  # We create a metadata object containing the originial sample annotation table, and the statistics from quality control software: fastqc, fastq_screen, disambiguate and kraken.
+
+  metadata_files_1 <- list.files(file.path(multiqc_path_1, 'multiqc_data'), pattern = '.txt', full.names = TRUE)
+  metadata_files_2 <- list.files(file.path(multiqc_path_2, 'multiqc_data'), pattern = '.txt', full.names = TRUE)
+  metadata_files <- c(metadata_files_1, metadata_files_2)
+  metadata_files <- grep('multiqc_citations|multiqc_sources|junction_saturation|rseqc_read_dups|rseqc_read_gc', metadata_files, value = TRUE, invert = TRUE)
+
+  metadata_list <- foreach (mf = metadata_files) %do% {
+    read_tsv(mf)
+  }
+  names(metadata_list) <- metadata_files %>% basename %>% gsub("multiqc_|.txt", "", .)
+
+
+  # GTF annotation
+  gtf_df <- import(gtf_file) %>% as.data.frame %>%
+    mutate(
+      is.mito = seqnames == 'chrM',
+      is.ribo = grepl("(?i)^RPS|^RPL", gene_name)
+    )
+
+  # Read Count files names
+  count_files <- list.files(counts_dir,'*counts.txt$', full.names = T)
+
+  # Load annotation and generate function to import count files
+  if(feature_level == 'gene') {
+    seq_anno <- read.table(count_files[1], header = T, sep = '\t', as.is = T, check.names = F) %>%
+      dplyr::select(!ends_with('.bam'))  %>%
+      dplyr::mutate(
+        Geneid2 = Geneid,
+        is.mito = grepl('chrM|MT', Chr)
+      ) %>%
+      dplyr::rename('gene_id' = 'Geneid') %>%
+      column_to_rownames(var = 'Geneid2')
+
+    seq_anno <- left_join(
+      seq_anno,
+        gtf_df %>% dplyr::filter(type == 'gene') %>% dplyr::select(gene_id, gene_name, gene_type)
+      ) %>%
+      mutate(
+        is.ribo = grepl("(?i)^RPS|^RPL", gene_name)
+      ) %>%
+      dplyr::mutate(gene_id2 = gene_id) %>%
+      column_to_rownames(var = 'gene_id2')
+
+    getSignal <- function(cf, signal = signal) {
+      x <- read.table(cf, header = T, sep = '\t', as.is = T, check.names = F) %>%
+        dplyr::select(-Chr:-Length) %>%
+        column_to_rownames(var = 'Geneid')
+      colnames(x) <- colnames(x) %>% basename %>% gsub(".bam", "", .) %>% gsub(".disambiguated.*", "", .) %>%
+        unique
+      return(x)
+    }
+  }
+  if(feature_level == 'transcript') {
+    seq_anno <- read.table(count_files[1], header = T, sep = '\t', as.is = T, check.names = F) %>%
+      dplyr::select(!ends_with('.bam'))  %>%
+      dplyr::mutate(
+        Geneid2=Geneid,
+        is.mito = grepl('chrM|MT', Chr)
+      ) %>%
+      dplyr::rename('transcript_id' = 'Geneid') %>%
+      column_to_rownames(var = 'Geneid2')
+
+    seq_anno <- left_join(
+      seq_anno,
+        gtf_df %>% dplyr::filter(type == 'transcript') %>% dplyr::select(transcript_id, transcript_type, transcript_name, transcript_support_level, tag, gene_name, gene_type)
+      ) %>%
+      mutate(
+        is.ribo = grepl("(?i)^RPS|^RPL", gene_name)
+      ) %>%
+      dplyr::mutate(transcript_id2=transcript_id) %>%
+      column_to_rownames(var = 'transcript_id2')
+
+    getSignal <- function(cf, signal = signal) {
+      x <- read.table(cf, header = T, sep = '\t', as.is = T, check.names = F) %>%
+        dplyr::select(-Chr:-Length) %>%
+        column_to_rownames(var = 'Geneid')
+      colnames(x) <- colnames(x) %>% basename %>% gsub(".bam", "", .) %>% gsub(".disambiguated.*", "", .) %>%
+        unique
+      return(x)
+    }
+  }
+  if(feature_level == 'exon') {
+    seq_anno <- read.table(countFiles[1], header = T, sep = '\t', as.is = T, check.names = F) %>%
+      dplyr::select(Geneid:Length) %>%
+      dplyr::mutate(
+        Geneid2=make.names(Geneid, unique = TRUE),
+        is.mito = grepl('chrM|MT', Chr)
+      ) %>%
+      column_to_rownames(var = 'Geneid2')
+
+    getSignal <- function(cf, signal = signal) {
+      x <- read.table(cf, header = T, sep = '\t', as.is = T, check.names = F) %>%
+        dplyr::select(-Chr:-Length) %>%
+        mutate(Geneid=make.names(Geneid, unique = TRUE)) %>%
+        column_to_rownames(var = 'Geneid')
+      colnames(x) <- colnames(x) %>% basename %>% gsub(".bam", "", .) %>% gsub(".disambiguated.*", "", .) %>%
+        unique
+      return(x)
+    }
+  }
+
+
+  # Import counts files and create counts matrix
+  res <- mclapply(count_files, getSignal, mc.cores = n_cpu)
+  signal <- as.matrix(do.call("cbind", res))
+
+  # Generate SummarizedExperiment
+  se_res <- SummarizedExperiment(
+    assays = list(counts = signal),
+    rowData = seq_anno[rownames(signal),],
+    colData = sample_annot[colnames(signal),],
+    metadata = metadata_list
+  )
+
+  # Remove ENSEMBL version from gene name
+  rownames(se_res) <- rownames(se_res) %>% gsub("\\..*", "", .)
+
+  # Add QC
+  se_res <- addPerCellQCMetrics(
+    se_res,
+    subsets=list(
+      Mito=which(rowData(se_res)$is.mito),
+      Ribo=which(rowData(se_res)$is.ribo)
+    ),
+    percent.top = c(1,5,10,20),
+    threshold = 3
+    )
+
+  se_res <- addPerFeatureQCMetrics(
+    se_res,
+    threshold = 3
+    )
+
+  # Save final object
+  saveRDS(se_res, file = output_file)
+#+end_src
+
+* Create script to input matrix of HoneyBadger
+#+name: getSnpMat_for_HoneyBADGER
+#+begin_src R :session sh_metadata :results output silent :shebang "#!/usr/bin/env Rscript" :tangle pipelines/rnaseq_star_disambiguate_featurecounts_varcall_pe/getSnpMat_for_HoneyBADGER.R
+  args <- commandArgs(trailingOnly=TRUE)
+
+  library(tidyverse)
+  library(HoneyBADGER)
+  library(parallel)
+  library(GenomicRanges)
+  library(Rsamtools)
+
+  bam_file <- args[1]
+  index_file <- args[2]
+  snp_file <- args[3]
+  n_cpu <- args[4]
+  out_file <- args[5]
+
+  ## load bam and index file list
+  bam_list = read_tsv(bam_file, col_names = 'X', show_col_types = FALSE) %>% pull(X)
+  index_list = read_tsv(index_file, col_names = 'X', show_col_types = FALSE) %>% pull(X)
+
+  ## load snp file
+  snps <- readRDS(snp_file)
+  ## get rid of non single nucleotide changes
+  vi <- width(snps@elementMetadata$REF) == 1
+  snps <- snps[vi,]
+  ## also gets rid of sites with multiple alt alleles though...hard to know which is in our patient
+  vi <- width(snps@elementMetadata$ALT@partitioning) == 1
+  snps <- snps[vi,]
+
+  ## create the matrix of SNP coverage as well as reference and allele count
+  results <- getSnpMats(snps, bam_list, index_list, n.cores = n_cpu)
+
+  ## prepare output
+  colnames(results$refCount) <- gsub('', '', basename(bam_list))
+  colnames(results$altCount) <- gsub('', '', basename(bam_list))
+  colnames(results$cov) <- gsub('', '', basename(bam_list))
+  saveRDS(results, out_file)
+#+end_src
+
+
+
+
+
+
+* Run main pipeline
+#+name: run_pipeline
+#+begin_src sh :session sh_metadata :results output silent :comments org :shebang "#!/bin/bash"
+
+  unset multiqc_dep
+  unset multiqc_raw_dep
+  unset multiqc_mapping_1_dep
+  unset multiqc_mapping_2_dep
+  unset multiqc_featureCounts_unique_1_dep
+  unset multiqc_featureCounts_unique_2_dep
+  unset donors_dep
+  unset donors_bam
+  unset donors_bai
+  declare -A donors_dep
+  declare -A donors_bam
+  declare -A donors_bai
+
+  for FQ1 in $(cut -f 1 $FASTQLIST); do
+    SM=$(basename $FQ1 | sed -r 's/^[0-9]+.[A-Z]-(.*)_R..fastq.gz/\1/' | sed -r 's/^(.*)_S[0-9]+_R._[0-9]+.fastq.gz/\1/' | sed -r 's/(.*)_R.\.fastq.gz/\1/'| sed -n 's/^\([^_]*_[^_]*\).*_1.fq.gz/\1/p')
+    BASEFQ1=$(basename $FQ1 | sed 's/.fastq.gz//' | sed 's/.fq.gz//')
+    FQ2=$(grep $FQ1 $FASTQLIST | cut -f 2)
+    BASEFQ2=$(basename $FQ2 | sed 's/.fastq.gz//' | sed 's/.fq.gz//')
+
+    if ! grep -q $SM $SAMPLE_ANNOT; then
+      printf "Sample $SM not found in sample annotation file ($SAMPLE_ANNOT)"
+    else
+      printf "\n\n####### Submit jobs for $SM\n"
+
+      SMDONOR=$(cat $DONOR_ANNOT | awk -v s=$SM 'BEGIN{FS=","}$1==s{print $2}' | sed 's/ /_/g' | sed 's/\"//g' | sed 's/-/_/g')
+      if [ ! ${donors_dep[$SMDONOR]+_} ]; then donors_dep[$SMDONOR]=''; fi
+      if [ ! ${donors_bam[$SMDONOR]+_} ]; then donors_bam[$SMDONOR]=''; fi
+
+      # FastQ Screen
+      ###########################################################################
+      CWDIR=fastq_screen
+      pushd $CWDIR
+      NREADS=100000
+
+      NCPU=8
+      let MEM_MB=1024*5
+      
+      (
+      echo "#"\!/bin/bash
+      echo "#SBATCH --job-name=${CWDIR}-${SM}"
+      echo "#SBATCH --cpus-per-task=$NCPU"
+      echo "#SBATCH --mem-per-cpu=$MEM_MB"
+      echo "#SBATCH --time=06:00:00"
+      echo "#SBATCH --error=${SM}.%j.err"
+      echo "#SBATCH --output=${SM}.%j.out"
+      echo "
+      echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+      echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+      module load $BOWTIE2_ML
+      $FASTQSCREEN --threads $NCPU --aligner bowtie2 --subset $FASTQSCREEN_SUBSET -conf $FASTQSCREEN_CONF --threads $NCPU --bowtie2 '-k 10 --very-sensitive --trim5 4 --trim3 4' $FQ1
+      ") > ${SM}.sbatch
+      JOBID_fastq_screen=$(sbatch --parsable ${SM}.sbatch)
+      multiqc_dep+=":$JOBID_fastq_screen"
+      popd
+
+      # Kraken2
+      ###########################################################################
+      CWDIR=kraken2
+      pushd $CWDIR
+
+      NCPU=8
+      let MEM_MB=1024*2
+
+      (
+      echo "#"\!/bin/bash
+      echo "#SBATCH --job-name=${CWDIR}-${SM}"
+      echo "#SBATCH --cpus-per-task=$NCPU"
+      echo "#SBATCH --mem-per-cpu=$MEM_MB"
+      echo "#SBATCH --time=06:00:00"
+      echo "#SBATCH --error=${SM}.%j.err"
+      echo "#SBATCH --output=${SM}.%j.out"
+      echo "
+      echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+      echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+      module load $KRAKEN_ML
+      kraken2 --db $KRAKEN2_DB_PATH \\
+        --gzip-compressed \\
+        --classified-out ${SM}.classified-out.txt \\
+        --unclassified-out ${SM}.unclassified-out.txt \\
+        --unclassified-out ${SM}.unclassified-out.txt \\
+        --output ${SM}.kraken2 \\
+        --report ${SM}.k2report \\
+        --report-minimizer-data \\
+        --minimum-hit-groups 3 \\
+        --threads $NCPU \\
+        $FQ1
+      ") > ${SM}.sbatch
+      JOBID_kraken2=$(sbatch --parsable ${SM}.sbatch)
+      multiqc_dep+=":$JOBID_kraken2"
+      popd
+
+      # FastQC rawdata
+      ###########################################################################
+      CWDIR=fastqc_raw
+      pushd $CWDIR
+
+      NCPU=2
+      let MEM_MB=1024*2
+
+      (
+      echo "#"\!/bin/bash
+      echo "#SBATCH --job-name=${CWDIR}-${SM}"
+      echo "#SBATCH --cpus-per-task=$NCPU"
+      echo "#SBATCH --mem-per-cpu=$MEM_MB"
+      echo "#SBATCH --time=24:00:00"
+      echo "#SBATCH --error=${SM}.%j.err"
+      echo "#SBATCH --output=${SM}.%j.out"
+      echo "
+      echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+      echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+      module load $FASTQC_ML
+      fastqc -q -o ./  -t $NCPU $FQ1 $FQ2
+      ") > ${SM}.sbatch
+      JOBID_fastqc_raw=$(sbatch --parsable ${SM}.sbatch)
+      multiqc_raw_dep+=":$JOBID_fastqc_raw"
+      popd
+
+
+      # Trim_galore
+      ###########################################################################
+      CWDIR=trim_galore
+      QCDIR=$PWD/fastqc_trimmed
+      pushd $CWDIR
+
+      NCPU=1
+      let MEM_MB=1024*5
+
+      (
+      echo "#"\!/bin/bash
+      echo "#SBATCH --job-name=${CWDIR}-${SM}"
+      echo "#SBATCH --cpus-per-task=$NCPU"
+      echo "#SBATCH --mem-per-cpu=$MEM_MB"
+      echo "#SBATCH --time=24:00:00"
+      echo "#SBATCH --error=${SM}.%j.err"
+      echo "#SBATCH --output=${SM}.%j.out"
+      echo "
+      echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+      echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+      module load $FASTQC_ML $TRIMGALORE_ML
+      trim_galore -q 20 --fastqc --length 20 --fastqc_args \"--outdir $QCDIR\" --paired $FQ1 $FQ2
+      mv ${BASEFQ1}_val_1.fq.gz ${BASEFQ1}.fastq.gz
+      mv ${BASEFQ2}_val_2.fq.gz ${BASEFQ2}.fastq.gz
+      ") > ${SM}.sbatch
+      FQ1trim=$PWD/$(basename $FQ1 | sed 's/.fastq.gz/_val_1.fq.gz/')
+      FQ2trim=$PWD/$(basename $FQ2 | sed 's/.fastq.gz/_val_2.fq.gz/')
+      JOBID_trim_galore=$(sbatch --parsable ${SM}.sbatch)
+      multiqc_dep+=":$JOBID_trim_galore"
+      popd
+
+
+      # STAR-2pass alignment to genome 1
+      ###########################################################################
+      CWDIR=star/$GENOMEBUILD_1
+      FQ1TRIMMED=$PWD/trim_galore/${BASEFQ1}.fastq.gz
+      FQ2TRIMMED=$PWD/trim_galore/${BASEFQ2}.fastq.gz
+      let OVERHANG=${READ_LENGTH}-1
+
+      pushd $CWDIR
+
+      NCPU=8
+      let MEM_MB=(1024*8)
+
+      (
+      echo "#"\!/bin/bash
+      echo "#SBATCH --job-name=${CWDIR}-${SM}"
+      echo "#SBATCH --cpus-per-task=$NCPU"
+      echo "#SBATCH --mem-per-cpu=$MEM_MB"
+      echo "#SBATCH --time=24:00:00"
+      echo "#SBATCH --error=${SM}.%j.err"
+      echo "#SBATCH --output=${SM}.%j.out"
+      echo "
+      echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+      echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+      module load $STAR_ML
+      STAR \
+        --genomeDir $STAR_INDEX_1 \
+        --sjdbGTFfile $GTF_1 \
+        --runThreadN $NCPU \
+        --readFilesIn $FQ1TRIMMED $FQ2TRIMMED \
+        --readFilesCommand gunzip -c \
+        --sjdbOverhang $OVERHANG \
+        --outFilterType BySJout \
+        --alignSJoverhangMin 8 \
+        --alignSJDBoverhangMin 1 \
+        --outFilterMultimapNmax 50 \
+        --outFilterMatchNmin 30 \
+        --outFilterMismatchNmax 10 \
+        --outFilterMismatchNoverLmax 0.05 \
+        --alignIntronMax 100000 \
+        --alignMatesGapMax 100000 \
+        --outMultimapperOrder Random \
+        --outSAMmapqUnique 60 \
+        --outSAMtype BAM SortedByCoordinate \
+        --limitBAMsortRAM 30000000000 \
+        --twopassMode Basic \
+        --outTmpDir ${SM}.2pass \
+        --outSAMattrRGline ID:$SM SM:$SM PL:ILLUMINA \
+        --outFileNamePrefix ${SM}_ \
+        --peOverlapNbasesMin 12 \
+        --peOverlapMMp 0.1
+      module load $SAMTOOLS_ML
+      samtools sort --threads $NCPU -n -o ${SM}.bam ${SM}_Aligned.sortedByCoord.out.bam
+      rm ${SM}_Aligned.sortedByCoord.out.bam
+      ") > ${SM}.sbatch
+      JOBID_star_1=$(sbatch --parsable --dependency=afterok:${JOBID_trim_galore} ${SM}.sbatch)
+      popd
+
+      # STAR-2pass alignment to genome 2
+      ###########################################################################
+      CWDIR=star/$GENOMEBUILD_2
+      FQ1TRIMMED=$PWD/trim_galore/${BASEFQ1}.fastq.gz
+      FQ2TRIMMED=$PWD/trim_galore/${BASEFQ2}.fastq.gz
+      let OVERHANG=${READ_LENGTH}-1
+
+      pushd $CWDIR
+
+      NCPU=8
+      let MEM_MB=(1024*6)
+
+      (
+      echo "#"\!/bin/bash
+      echo "#SBATCH --job-name=${CWDIR}-${SM}"
+      echo "#SBATCH --cpus-per-task=$NCPU"
+      echo "#SBATCH --mem-per-cpu=$MEM_MB"
+      echo "#SBATCH --time=24:00:00"
+      echo "#SBATCH --error=${SM}.%j.err"
+      echo "#SBATCH --output=${SM}.%j.out"
+      echo "
+      echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+      echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+      module load $STAR_ML
+      STAR \
+        --genomeDir $STAR_INDEX_2 \
+        --sjdbGTFfile $GTF_2 \
+        --runThreadN $NCPU \
+        --readFilesIn $FQ1TRIMMED $FQ2TRIMMED \
+        --readFilesCommand gunzip -c \
+        --sjdbOverhang $OVERHANG \
+        --outFilterType BySJout \
+        --alignSJoverhangMin 8 \
+        --alignSJDBoverhangMin 1 \
+        --outFilterMultimapNmax 50 \
+        --outFilterMatchNmin 30 \
+        --outFilterMismatchNmax 10 \
+        --outFilterMismatchNoverLmax 0.05 \
+        --alignIntronMax 100000 \
+        --alignMatesGapMax 100000 \
+        --outMultimapperOrder Random \
+        --outSAMmapqUnique 60 \
+        --outSAMtype BAM SortedByCoordinate \
+        --limitBAMsortRAM 30000000000 \
+        --twopassMode Basic \
+        --outTmpDir ${SM}.2pass \
+        --outSAMattrRGline ID:$SM SM:$SM PL:ILLUMINA \
+        --outFileNamePrefix ${SM}_ \
+        --peOverlapNbasesMin 12 \
+        --peOverlapMMp 0.1
+      module load $SAMTOOLS_ML
+      samtools sort --threads $NCPU -n -o ${SM}.bam ${SM}_Aligned.sortedByCoord.out.bam
+      rm ${SM}_Aligned.sortedByCoord.out.bam
+      ") > ${SM}.sbatch
+      JOBID_star_2=$(sbatch --parsable --dependency=afterok:${JOBID_trim_galore} ${SM}.sbatch)
+      popd
+
+      # Disambiguate
+      ###########################################################################
+      CWDIR=disambiguate
+      BAM_1=$PWD/star/$GENOMEBUILD_1/${SM}.bam
+      BAM_2=$PWD/star/$GENOMEBUILD_2/${SM}.bam
+
+      pushd $CWDIR
+
+      NCPU=8
+      let MEM_MB=(1024*6)
+      (
+      echo "#"\!/bin/bash
+      echo "#SBATCH --job-name=${CWDIR}-${SM}"
+      echo "#SBATCH --cpus-per-task=$NCPU"
+      echo "#SBATCH --mem-per-cpu=$MEM_MB"
+      echo "#SBATCH --time=24:00:00"
+      echo "#SBATCH --error=${SM}.%j.err"
+      echo "#SBATCH --output=${SM}.%j.out"
+      echo "
+      echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+      echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+      $DISAMBIGUATE -s $SM -o ./ -a star ${BAM_1} ${BAM_2}
+      module load $SAMTOOLS_ML
+      for BAM in ${SM}.disambiguatedSpeciesA.bam ${SM}.ambiguousSpeciesA.bam ${SM}.disambiguatedSpeciesB.bam ${SM}.ambiguousSpeciesB.bam; do
+        if [ -f "\$BAM" ]; then
+          samtools sort --threads $NCPU -m 4G -T ${SM}.sort.tmp -o ${SM}.tmp.sort.bam \$BAM
+          samtools index ${SM}.tmp.sort.bam
+          # Fix BAM file
+          samtools view -h ${SM}.tmp.sort.bam | samtools view -b -o ${SM}.fixed.bam
+          if [ \$? -eq 0 ]; then
+            rm ${SM}.tmp.sort.bam*
+            mv ${SM}.fixed.bam \$BAM
+          fi
+          fi
+      done
+
+      for BAM in \$(ls ${SM}.*.bam); do
+        NEWBAM=\$(echo \$BAM | sed 's/SpeciesA/_${GENOMEBUILD_1}/' | sed 's/SpeciesB/_${GENOMEBUILD_2}/')
+        mv \$BAM \$NEWBAM
+      done
+      
+      ") > ${SM}.sbatch
+      JOBID_disambiguate=$(sbatch --parsable --dependency=afterok:${JOBID_star_1}:${JOBID_star_2} ${SM}.sbatch)
+      multiqc_dep+=":$JOBID_disambiguate"
+      popd
+
+      # RSeQC GENOME 1
+      ###########################################################################
+      CWDIR=rseqc/$GENOMEBUILD_1
+      BAM=$PWD/disambiguate/${SM}.disambiguated_${GENOMEBUILD_1}.bam
+      GTF_BED=$GTF_BED_1
+
+      pushd $CWDIR
+
+      NCPU=1
+      let MEM_MB=1024*10
+
+      (
+      echo "#"\!/bin/bash
+      echo "#SBATCH --job-name=rseqc-1-${SM}"
+      echo "#SBATCH --cpus-per-task=$NCPU"
+      echo "#SBATCH --mem-per-cpu=$MEM_MB"
+      echo "#SBATCH --time=24:00:00"
+      echo "#SBATCH --error=${SM}.%j.err"
+      echo "#SBATCH --output=${SM}.%j.out"
+      echo "
+      echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+      echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+      module load $RSeQC_REQ
+      infer_experiment.py -r $GTF_BED -i $BAM > ${SM}.strandeness
+      junction_saturation.py -i $BAM -o $SM -r $GTF_BED
+      bam_stat.py -i $BAM -q 20 > ${SM}.bam_stat.out
+      read_distribution.py -i $BAM -r $GTF_BED > ${SM}.read_distribution.out
+      read_duplication.py -i $BAM -q 20 -o $SM
+      read_GC.py -i $BAM -o $SM
+      #geneBody_coverage.py -i $BAM -r $GTF_BED -o $SM
+      ") > ${SM}.sbatch
+      JOBID_rseqc_1=$(sbatch --parsable --dependency=afterok:${JOBID_disambiguate} ${SM}.sbatch)
+      multiqc_mapping_1_dep+=":$JOBID_rseqc_1"
+      popd
+
+      # RSeQC GENOME 2
+      ###########################################################################
+      CWDIR=rseqc/$GENOMEBUILD_2
+      BAM=$PWD/disambiguate/${SM}.disambiguated_${GENOMEBUILD_2}.bam
+      GTF_BED=$GTF_BED_2
+
+      pushd $CWDIR
+
+      NCPU=1
+      let MEM_MB=1024*10
+
+      (
+      echo "#"\!/bin/bash
+      echo "#SBATCH --job-name=rseqc-2-${SM}"
+      echo "#SBATCH --cpus-per-task=$NCPU"
+      echo "#SBATCH --mem-per-cpu=$MEM_MB"
+      echo "#SBATCH --time=24:00:00"
+      echo "#SBATCH --error=${SM}.%j.err"
+      echo "#SBATCH --output=${SM}.%j.out"
+      echo "
+      echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+      echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+      module load $RSeQC_REQ
+      infer_experiment.py -r $GTF_BED -i $BAM > ${SM}.strandeness
+      junction_saturation.py -i $BAM -o $SM -r $GTF_BED
+      bam_stat.py -i $BAM -q 20 > ${SM}.bam_stat.out
+      read_distribution.py -i $BAM -r $GTF_BED > ${SM}.read_distribution.out
+      read_duplication.py -i $BAM -q 20 -o $SM
+      read_GC.py -i $BAM -o $SM
+      #geneBody_coverage.py -i $BAM -r $GTF_BED -o $SM
+      ") > ${SM}.sbatch
+      JOBID_rseqc_2=$(sbatch --parsable --dependency=afterok:${JOBID_disambiguate} ${SM}.sbatch)
+      multiqc_mapping_2_dep+=":$JOBID_rseqc_2"
+      popd
+
+      # featurecounts GENOME 1
+      ###########################################################################
+      CWDIR=featureCounts/$GENOMEBUILD_1
+      BAM=$PWD/disambiguate/${SM}.disambiguated_${GENOMEBUILD_1}.bam
+      GTF=$GTF_1
+      INF_EXP=$PWD/rseqc/$GENOMEBUILD_1/${SM}.strandeness
+
+      pushd $CWDIR
+      mkdir -p gene exon transcript
+
+      NCPU=6
+      let MEM_MB=1024*4
+
+      (
+      echo "#"\!/bin/bash
+      echo "#SBATCH --job-name=featureCounts-1-${SM}"
+      echo "#SBATCH --cpus-per-task=$NCPU"
+      echo "#SBATCH --mem-per-cpu=$MEM_MB"
+      echo "#SBATCH --time=24:00:00"
+      echo "#SBATCH --error=${SM}.%j.err"
+      echo "#SBATCH --output=${SM}.%j.out"
+      echo "
+      echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+      echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+      module purge
+      module load gcc/8.2.0 $SUBREAD_ML
+      source $PIPELINE_UTILS/*
+      STD=\$(strandedness $INF_EXP)
+      featureCounts -T $NCPU -p --countReadPairs -t exon -g gene_id -a $GTF -F GTF -M -O --minOverlap 10 -Q 10 -s \$STD -o gene/${SM}.counts.txt $BAM
+      featureCounts -T $NCPU -p --countReadPairs -t exon -f -J -a $GTF -F GTF -M -O --minOverlap 10 -Q 10 -s \$STD -o exon/${SM}.counts.txt $BAM
+      featureCounts -T $NCPU -p --countReadPairs -t exon -g transcript_id -J -a $GTF -F GTF -M -O --minOverlap 10 -Q 10 -s \$STD -o transcript/${SM}.counts.txt $BAM
+      ") > ${SM}.sbatch
+      JOBID_featureCounts_1=$(sbatch --parsable --dependency=afterok:${JOBID_disambiguate}:${JOBID_rseqc_1} ${SM}.sbatch)
+      multiqc_mapping_1_dep+=":$JOBID_featureCounts_1"
+      popd
+
+      # featurecounts GENOME 2
+      ###########################################################################
+      CWDIR=featureCounts/$GENOMEBUILD_2
+      BAM=$PWD/disambiguate/${SM}.disambiguated_${GENOMEBUILD_2}.bam
+      GTF=$GTF_2
+      INF_EXP=$PWD/rseqc/$GENOMEBUILD_2/${SM}.strandeness
+
+      pushd $CWDIR
+      mkdir -p gene exon transcript
+
+      NCPU=6
+      let MEM_MB=1024*4
+
+      (
+      echo "#"\!/bin/bash
+      echo "#SBATCH --job-name=featureCounts-2-${SM}"
+      echo "#SBATCH --cpus-per-task=$NCPU"
+      echo "#SBATCH --mem-per-cpu=$MEM_MB"
+      echo "#SBATCH --time=24:00:00"
+      echo "#SBATCH --error=${SM}.%j.err"
+      echo "#SBATCH --output=${SM}.%j.out"
+      echo "
+      echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+      echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+      module load $SUBREAD_ML
+      source $PIPELINE_UTILS/*
+      STD=\$(strandedness $INF_EXP)
+      featureCounts -T $NCPU -p --countReadPairs -t exon -g gene_id -a $GTF -F GTF -M -O --minOverlap 10 -Q 10 -s \$STD -o gene/${SM}.counts.txt $BAM
+      featureCounts -T $NCPU -p --countReadPairs -t exon -f -J -a $GTF -F GTF -M -O --minOverlap 10 -Q 10 -s \$STD -o exon/${SM}.counts.txt $BAM
+      featureCounts -T $NCPU -p --countReadPairs -t exon -g transcript_id -J -a $GTF -F GTF -M -O --minOverlap 10 -Q 10 -s \$STD -o transcript/${SM}.counts.txt $BAM
+      ") > ${SM}.sbatch
+      JOBID_featureCounts_2=$(sbatch --parsable --dependency=afterok:${JOBID_disambiguate}:${JOBID_rseqc_2} ${SM}.sbatch)
+      multiqc_mapping_2_dep+=":$JOBID_featureCounts_2"
+      popd
+
+
+      # Process reads for variant calling
+      ###########################################################################
+      CWDIR=gatk_process_bam
+      BAM=$PWD/disambiguate/${SM}.disambiguated_${GENOMEBUILD_1}.bam
+
+      pushd $CWDIR
+
+      NCPU=4
+      let MEM_MB=1024*10
+
+      (
+      echo "#"\!/bin/bash
+      echo "#SBATCH --job-name=${CWDIR}-${SM}"
+      echo "#SBATCH --cpus-per-task=$NCPU"
+      echo "#SBATCH --mem-per-cpu=$MEM_MB"
+      echo "#SBATCH --time=24:00:00"
+      echo "#SBATCH --error=${SM}.%j.err"
+      echo "#SBATCH --output=${SM}.%j.out"
+      echo "
+      echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+      echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+      module purge
+      module load $PICARD_ML $GATK_ML $SAMTOOLS_ML
+
+      picard MarkDuplicates \\
+        TMP_DIR=. \\
+        MAX_RECORDS_IN_RAM=2000000 \\
+        I=$BAM \\
+        O=${SM}.duplicates.bam \\
+        CREATE_INDEX=true \\
+        M=${SM}.duplicates_metrics.txt > ${SM}.MarkDuplicates.out 2> ${SM}.MarkDuplicates.err
+
+      gatk SplitNCigarReads \\
+        --java-options "-Xmx30G" \\
+        -R ${GENOME_REF} \\
+        -I ${SM}.duplicates.bam \\
+        -O ${SM}.split.bam
+
+      gatk BaseRecalibrator \\
+        --java-options "-Xmx30G" \\
+        -I ${SM}.split.bam \\
+        --use-original-qualities \\
+        -O ${SM}.bqrs.table \\
+        -R ${GENOME_REF} \\
+        --known-sites $GATKbundle/Homo_sapiens_assembly38.dbsnp138.vcf \\
+        --known-sites $GATKbundle/Mills_and_1000G_gold_standard.indels.hg38.vcf \\
+        --known-sites $GATKbundle/Homo_sapiens_assembly38.known_indels.vcf > ${SM}.BaseRecalibrator.out 2> ${SM}.BaseRecalibrator.err
+
+      gatk ApplyBQSR \\
+        --java-options "-Xmx30G" \\
+        -I ${SM}.split.bam \\
+        -O ${SM}.bqsr.bam \\
+        -R ${GENOME_REF} \\
+        --add-output-sam-program-record \\
+        --use-original-qualities \\
+        --bqsr-recal-file ${SM}.bqrs.table > ${SM}.ApplyBQSR.out 2> ${SM}.ApplyBQSR.err
+
+      # The variant calling is done on the uniquely aligned reads only in order to reduce the number of false positive variants called
+      # NOT RUN, GATK4 SplitNCigarReads remove NH tag
+      # (samtools view -H ${SM}.bqsr.bam; samtools view ${SM}.bqsr.bam | grep -w 'NH:i:1') | samtools view -Sb -  > ${SM}.uniq.bam
+      # samtools index ${SM}.uniq.bam
+      ") > ${SM}.sbatch
+
+      JOBID_gatk=$(sbatch --parsable --dependency=afterok:${JOBID_disambiguate} ${SM}.sbatch)
+      multiqc_featureCounts_unique_1_dep+=":$JOBID_gatk"
+
+      popd
+
+      donors_dep[$SMDONOR]+=":$JOBID_gatk"
+      donors_bam[$SMDONOR]+=",${PWD}/${CWDIR}/${SM}.bqsr.bam"
+      donors_bai[$SMDONOR]+=",${PWD}/${CWDIR}/${SM}.bqsr.bai"
+
+    fi
+
+  done
+  multiqc_dep=${multiqc_dep:1} # remove leading ":"
+  multiqc_raw_dep=${multiqc_raw_dep:1} # remove leading ":"
+  multiqc_mapping_1_dep=${multiqc_mapping_1_dep:1} # remove leading ":"
+  multiqc_mapping_2_dep=${multiqc_mapping_2_dep:1} # remove leading ":"
+  multiqc_featureCounts_unique_1_dep=${multiqc_featureCounts_unique_1_dep:1} # remove leading ":"
+  multiqc_featureCounts_unique_2_dep=${multiqc_featureCounts_unique_2_dep:1} # remove leading ":"
+#+end_src
+
+
+* Run multiqc
+#+name: run_multiqc
+#+begin_src sh :session sh_metadata :results output silent :comments org :shebang "#!/bin/bash"
+  NCPU=1
+  let MEM_MB=1024*10
+  
+  printf "\n\n####### Submitting jobs for multiqc\n"
+
+  #  raw fastqc
+  ###########################################################################
+  SUBCWIDIR=fastqc_raw
+  CWDIR=multiqc/$SUBCWIDIR
+  PDIR=$PWD
+  pushd $CWDIR
+  NCPU=1
+  let MEM_MB=1024*5
+  use_dependencies=${multiqc_raw_dep}
+
+  (
+  echo "#"\!/bin/bash
+  echo "#SBATCH --job-name=${SUBCWIDIR}"
+  echo "#SBATCH --cpus-per-task=$NCPU"
+  echo "#SBATCH --mem-per-cpu=$MEM_MB"
+  echo "#SBATCH --time=24:00:00"
+  echo "#SBATCH --error=run.%j.err"
+  echo "#SBATCH --output=run.%j.out"
+  echo "
+  echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+  echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+  module load $PYTHON_ML
+  source $MULTIQC_ENV/bin/activate
+  multiqc \
+    -c ${MULTIQC_CONF} \
+    -fo ./ \
+    $PDIR/fastqc_raw
+  ") > run.sbatch
+  JOBID_multiqc_fastqc_raw=$(sbatch --parsable --dependency=afterok:${use_dependencies} run.sbatch)
+  
+  popd
+
+  #  processed
+  ###########################################################################
+  SUBCWIDIR=fastq_processed
+  CWDIR=multiqc/$SUBCWIDIR
+  PDIR=$PWD
+  pushd $CWDIR
+  NCPU=1
+  let MEM_MB=1024*5
+  use_dependencies=${multiqc_dep}
+
+  (
+  echo "#"\!/bin/bash
+  echo "#SBATCH --job-name=${SUBCWIDIR}"
+  echo "#SBATCH --cpus-per-task=$NCPU"
+  echo "#SBATCH --mem-per-cpu=$MEM_MB"
+  echo "#SBATCH --time=24:00:00"
+  echo "#SBATCH --error=run.%j.err"
+  echo "#SBATCH --output=run.%j.out"
+  echo "
+  echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+  echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+  module load $PYTHON_ML
+  source $MULTIQC_ENV/bin/activate
+  multiqc \
+   -c ${MULTIQC_CONF} \
+    -fo ./ \
+    $PDIR/fastq_screen \
+    $PDIR/kraken2 \
+    $PDIR/trim_galore \
+    $PDIR/fastqc_trimmed \
+    $PDIR/disambiguate 
+  ") > run.sbatch
+  JOBID_multiqc_fastq_processed=$(sbatch --parsable --dependency=afterok:$use_dependencies run.sbatch)
+  popd
+
+
+  #  mapping 1
+  ###########################################################################
+  SUBCWIDIR=mapping_$GENOMEBUILD_1
+  CWDIR=multiqc/$SUBCWIDIR
+  PDIR=$PWD
+  pushd $CWDIR
+  NCPU=1
+  let MEM_MB=1024*5
+  use_dependencies=${multiqc_mapping_1_dep}
+  
+  (
+  echo "#"\!/bin/bash
+  echo "#SBATCH --job-name=${CWDIR}"
+  echo "#SBATCH --cpus-per-task=$NCPU"
+  echo "#SBATCH --mem-per-cpu=$MEM_MB"
+  echo "#SBATCH --time=24:00:00"
+  echo "#SBATCH --error=run.%j.err"
+  echo "#SBATCH --output=run.%j.out"
+  echo "
+  echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+  echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+  module load $PYTHON_ML
+  source $MULTIQC_ENV/bin/activate
+  multiqc \
+   -c ${MULTIQC_CONF} \
+    -fo ./ \
+    $PDIR/star/$GENOMEBUILD_1 \
+    $PDIR/disambiguate \
+    $PDIR/rseqc/$GENOMEBUILD_1 \
+    $PDIR/featureCounts/$GENOMEBUILD_1/gene
+  ") > run.sbatch
+  JOBID_multiqc_mapping_1=$(sbatch --parsable --dependency=afterok:$use_dependencies run.sbatch)
+  popd
+
+  #  mapping 2
+  ###########################################################################
+  SUBCWIDIR=mapping_$GENOMEBUILD_2
+  CWDIR=multiqc/$SUBCWIDIR
+  PDIR=$PWD
+  pushd $CWDIR
+  NCPU=1
+  let MEM_MB=1024*5
+  use_dependencies=${multiqc_mapping_2_dep}
+  
+  (
+  echo "#"\!/bin/bash
+  echo "#SBATCH --job-name=${CWDIR}"
+  echo "#SBATCH --cpus-per-task=$NCPU"
+  echo "#SBATCH --mem-per-cpu=$MEM_MB"
+  echo "#SBATCH --time=24:00:00"
+  echo "#SBATCH --error=run.%j.err"
+  echo "#SBATCH --output=run.%j.out"
+  echo "
+  echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+  echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+  module load $PYTHON_ML
+  source $MULTIQC_ENV/bin/activate
+  multiqc \
+   -c ${MULTIQC_CONF} \
+    -fo ./ \
+    $PDIR/star/$GENOMEBUILD_2 \
+    $PDIR/disambiguate \
+    $PDIR/rseqc/$GENOMEBUILD_2 \
+    $PDIR/featureCounts/$GENOMEBUILD_2/gene
+  ") > run.sbatch
+  JOBID_multiqc_mapping_2=$(sbatch --parsable --dependency=afterok:$use_dependencies run.sbatch)
+  popd
+
+  #  featureCounts unique 1
+  ###########################################################################
+  SUBCWIDIR=featureCounts_unique_$GENOMEBUILD_1
+  CWDIR=multiqc/$SUBCWIDIR
+  PDIR=$PWD
+  pushd $CWDIR
+  NCPU=1
+  let MEM_MB=1024*5
+  use_dependencies=${multiqc_mapping_1_dep}
+  
+  (
+  echo "#"\!/bin/bash
+  echo "#SBATCH --job-name=${CWDIR}"
+  echo "#SBATCH --cpus-per-task=$NCPU"
+  echo "#SBATCH --mem-per-cpu=$MEM_MB"
+  echo "#SBATCH --time=24:00:00"
+  echo "#SBATCH --error=run.%j.err"
+  echo "#SBATCH --output=run.%j.out"
+  echo "
+  echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+  echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+  module load $PYTHON_ML
+  source $MULTIQC_ENV/bin/activate
+  multiqc \
+   -c ${MULTIQC_CONF} \
+    -fo ./ \
+    $PDIR/star/$GENOMEBUILD_1 \
+    $PDIR/disambiguate \
+    $PDIR/rseqc/$GENOMEBUILD_1 \
+    $PDIR/featureCounts_unique/$GENOMEBUILD_1/gene
+  ") > run.sbatch
+  JOBID_multiqc_featureCounts_unique_1=$(sbatch --parsable --dependency=afterok:$use_dependencies run.sbatch)
+  popd
+
+  #  featureCounts unique 2
+  ###########################################################################
+  SUBCWIDIR=featureCounts_unique_$GENOMEBUILD_2
+  CWDIR=multiqc/$SUBCWIDIR
+  PDIR=$PWD
+  pushd $CWDIR
+  NCPU=1
+  let MEM_MB=1024*5
+  use_dependencies=${multiqc_mapping_2_dep}
+  
+  (
+  echo "#"\!/bin/bash
+  echo "#SBATCH --job-name=${CWDIR}"
+  echo "#SBATCH --cpus-per-task=$NCPU"
+  echo "#SBATCH --mem-per-cpu=$MEM_MB"
+  echo "#SBATCH --time=24:00:00"
+  echo "#SBATCH --error=run.%j.err"
+  echo "#SBATCH --output=run.%j.out"
+  echo "
+  echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+  echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+  module load $PYTHON_ML
+  source $MULTIQC_ENV/bin/activate
+  multiqc \
+   -c ${MULTIQC_CONF} \
+    -fo ./ \
+    $PDIR/star/$GENOMEBUILD_2 \
+    $PDIR/disambiguate \
+    $PDIR/rseqc/$GENOMEBUILD_2 \
+    $PDIR/featureCounts_unique/$GENOMEBUILD_2/gene
+  ") > run.sbatch
+  JOBID_multiqc_featureCounts_unique_2=$(sbatch --parsable --dependency=afterok:$use_dependencies run.sbatch)
+  popd
+#+end_src
+
+
+* Generate SCE objects
+#+name: run_generate_se
+#+begin_src sh :session sh_metadata :results output silent :comments org :shebang "#!/bin/bash"
+
+  printf "\n\n####### Submitting jobs for summarizedExperiment\n"
+
+  
+  CWDIR=summarizedExperiment
+  PDIR=$PWD
+  GEN_SE=$PDIR/generate_se.R
+  pushd $CWDIR
+  NCPU=8
+  let MEM_MB=1024*2
+
+  # SE for GENOME 1
+  ###########################################################################
+  GB=${GENOMEBUILD_1}
+  GTF=${GTF_1}
+
+  (
+  echo "#"\!/bin/bash
+  echo "#SBATCH --job-name=generate_se_gene_${GB}"
+  echo "#SBATCH --cpus-per-task=$NCPU"
+  echo "#SBATCH --mem-per-cpu=$MEM_MB"
+  echo "#SBATCH --time=05:00:00"
+  echo "#SBATCH --error=generate_se_gene_${GB}.%j.err"
+  echo "#SBATCH --output=generate_se_gene_${GB}.%j.out"
+  echo "
+  echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+  echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+  module load $R_ML $CURL_ML
+  Rscript $GEN_SE $PDIR/featureCounts/$GB/gene gene $SAMPLE_ANNOT $GTF $PDIR/multiqc/fastq_processed $PDIR/multiqc/mapping_$GB $NCPU ./se_${GB}_gene.rds
+  ") > generate_se_${GB}_gene.sbatch
+  JOBID_generate_se_gene_1=$(sbatch --parsable --dependency=afterok:$JOBID_multiqc_mapping_1 generate_se_${GB}_gene.sbatch)
+
+  # SE for GENOME 2
+  ###########################################################################
+  GB=${GENOMEBUILD_2}
+  GTF=${GTF_2}
+
+  (
+  echo "#"\!/bin/bash
+  echo "#SBATCH --job-name=generate_se_gene_${GB}"
+  echo "#SBATCH --cpus-per-task=$NCPU"
+  echo "#SBATCH --mem-per-cpu=$MEM_MB"
+  echo "#SBATCH --time=05:00:00"
+  echo "#SBATCH --error=generate_se_gene_${GB}.%j.err"
+  echo "#SBATCH --output=generate_se_gene_${GB}.%j.out"
+  echo "
+  echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+  echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+  module load $R_ML $CURL_ML
+  Rscript $GEN_SE $PDIR/featureCounts/$GB/gene gene $SAMPLE_ANNOT $GTF $PDIR/multiqc/fastq_processed $PDIR/multiqc/mapping_$GB $NCPU ./se_${GB}_gene.rds
+  ") > generate_se_${GB}_gene.sbatch
+  JOBID_generate_se_gene_2=$(sbatch --parsable --dependency=afterok:$JOBID_multiqc_mapping_2 generate_se_${GB}_gene.sbatch)
+
+
+  # SE  with featurecounts unique for GENOME 1
+  ###########################################################################
+  GB=${GENOMEBUILD_1}
+  GTF=${GTF_1}
+
+  (
+  echo "#"\!/bin/bash
+  echo "#SBATCH --job-name=generate_se_gene_unique_${GB}"
+  echo "#SBATCH --cpus-per-task=$NCPU"
+  echo "#SBATCH --mem-per-cpu=$MEM_MB"
+  echo "#SBATCH --time=05:00:00"
+  echo "#SBATCH --error=generate_se_gene_unique_${GB}.%j.err"
+  echo "#SBATCH --output=generate_se_gene_unique_${GB}.%j.out"
+  echo "
+  echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+  echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+  module load $R_ML $CURL_ML
+  Rscript $GEN_SE $PDIR/featureCounts_unique/$GB/gene gene $SAMPLE_ANNOT $GTF $PDIR/multiqc/fastq_processed $PDIR/multiqc/mapping_$GB $NCPU ./se_${GB}_gene_unique.rds
+  ") > generate_se_${GB}_gene_unique.sbatch
+  JOBID_generate_se_gene_unique_1=$(sbatch --parsable --dependency=afterok:$JOBID_multiqc_featureCounts_unique_1 generate_se_${GB}_gene_unique.sbatch)
+
+
+  # SE  with featurecounts unique for GENOME 2
+  ###########################################################################
+  GB=${GENOMEBUILD_2}
+  GTF=${GTF_2}
+
+  (
+  echo "#"\!/bin/bash
+  echo "#SBATCH --job-name=generate_se_gene_unique_${GB}"
+  echo "#SBATCH --cpus-per-task=$NCPU"
+  echo "#SBATCH --mem-per-cpu=$MEM_MB"
+  echo "#SBATCH --time=05:00:00"
+  echo "#SBATCH --error=generate_se_gene_unique_${GB}.%j.err"
+  echo "#SBATCH --output=generate_se_gene_unique_${GB}.%j.out"
+  echo "
+  echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+  echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+  module load $R_ML $CURL_ML
+  Rscript $GEN_SE $PDIR/featureCounts_unique/$GB/gene gene $SAMPLE_ANNOT $GTF $PDIR/multiqc/fastq_processed $PDIR/multiqc/mapping_$GB $NCPU ./se_${GB}_gene_unique.rds
+  ") > generate_se_${GB}_gene_unique.sbatch
+  JOBID_generate_se_gene_unique_2=$(sbatch --parsable --dependency=afterok:$JOBID_multiqc_featureCounts_unique_2 generate_se_${GB}_gene_unique.sbatch)
+
+  # SE for TX in GENOME 1
+  ###########################################################################
+  GB=${GENOMEBUILD_1}
+  GTF=${GTF_1}
+
+  (
+  echo "#"\!/bin/bash
+  echo "#SBATCH --job-name=generate_se_tx_${GB}"
+  echo "#SBATCH --cpus-per-task=$NCPU"
+  echo "#SBATCH --mem-per-cpu=$MEM_MB"
+  echo "#SBATCH --time=05:00:00"
+  echo "#SBATCH --error=generate_se_tx_${GB}.%j.err"
+  echo "#SBATCH --output=generate_se_tx_${GB}.%j.out"
+  echo "
+  echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+  echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+  module load $R_ML $CURL_ML
+  Rscript $GEN_SE $PDIR/featureCounts/$GB/transcript transcript $SAMPLE_ANNOT $GTF $PDIR/multiqc/fastq_processed $PDIR/multiqc/mapping_$GB $NCPU ./se_${GB}_tx.rds
+  ") > generate_se_${GB}_tx.sbatch
+  JOBID_generate_se_tx_1=$(sbatch --parsable --dependency=afterok:$JOBID_multiqc_mapping_1 generate_se_${GB}_tx.sbatch)
+
+  # SE for TX in GENOME 2
+  ###########################################################################
+  GB=${GENOMEBUILD_2}
+  GTF=${GTF_2}
+
+  (
+  echo "#"\!/bin/bash
+  echo "#SBATCH --job-name=generate_se_tx_${GB}"
+  echo "#SBATCH --cpus-per-task=$NCPU"
+  echo "#SBATCH --mem-per-cpu=$MEM_MB"
+  echo "#SBATCH --time=05:00:00"
+  echo "#SBATCH --error=generate_se_tx_${GB}.%j.err"
+  echo "#SBATCH --output=generate_se_tx_${GB}.%j.out"
+  echo "
+  echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+  echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+  module load $R_ML $CURL_ML
+  Rscript $GEN_SE $PDIR/featureCounts/$GB/transcript transcript $SAMPLE_ANNOT $GTF $PDIR/multiqc/fastq_processed $PDIR/multiqc/mapping_$GB $NCPU ./se_${GB}_tx.rds
+  ") > generate_se_${GB}_tx.sbatch
+  JOBID_generate_se_tx_2=$(sbatch --parsable --dependency=afterok:$JOBID_multiqc_mapping_2 generate_se_${GB}_tx.sbatch)
+
+
+  popd
+#+end_src
+
+* Run HaplotypeCaller at donor level
+#+name: run_HaplotypeCaller_cmd
+#+begin_src sh :session sh_metadata :results output silent :comments org :shebang "#!/bin/bash"
+  CWDIR=haplotype_caller
+  pushd $CWDIR
+  for DONOR in "${!donors_bam[@]}"; do
+    printf "\n\n####### Submitting HaplotypeCaller jobs for $DONOR\n"
+    use_dependencies=${donors_dep[$DONOR]}
+    use_dependencies=${use_dependencies:1}
+    bam_list=${donors_bam[$DONOR]}
+    bam_list=${bam_list:1}
+
+    # bam list
+    echo $bam_list | tr "," "\n" > ${DONOR}.bamlist
+
+    NCPU=4
+    let MEM_MB=1024*10
+    (
+    echo "#"\!/bin/bash
+    echo "#SBATCH --job-name=${DONOR}-${CWDIR}"
+    echo "#SBATCH --cpus-per-task=$NCPU"
+    echo "#SBATCH --mem-per-cpu=$MEM_MB"
+    echo "#SBATCH --time=72:00:00"
+    echo "#SBATCH --error=${DONOR}.%j.err"
+    echo "#SBATCH --output=${DONOR}.%j.out"
+    echo "
+    echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+    echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+
+    module load $GATK_ML
+    
+
+    gatk HaplotypeCaller \\
+      --java-options "-Xmx30G" \\
+      -R ${GENOME_REF} \\" ) > ${DONOR}.sbatch
+
+    awk '{print "-I "$0" \\"}' ${DONOR}.bamlist >> ${DONOR}.sbatch
+
+    echo "--dont-use-soft-clipped-bases \\
+      --standard-min-confidence-threshold-for-calling 20.0 \\
+      --dbsnp $GATKbundle/Homo_sapiens_assembly38.dbsnp138.vcf \\
+      -O ${DONOR}.gatk.vcf.gz
+    
+    gatk IndexFeatureFile --java-options -Xmx30G -I ${DONOR}.gatk.vcf.gz
+
+    gatk VariantFiltration \\
+      --java-options "-Xmx30G" \\
+      -R ${GENOME_REF} \\
+      -V ${DONOR}.gatk.vcf.gz \\
+      --window 35 \\
+      --cluster 3 \\
+      --filter-name \"FS\" \\
+      --filter \"FS > 30.0\" \\
+      --filter-name QD \\
+      --filter \"QD < 2.0\" \\
+      -O ${DONOR}.vcf
+
+    module purge
+    module load $JAVA_ML
+    java -Xmx30g -jar $SNPEFF ann -c $SNPEFF_CONF -s ${DONOR}.snpeff_stats.html $SNPEFF_DB ${DONOR}.vcf > ${DONOR}.ann.vcf
+    java -Xmx30g -jar $SNPSIFT  annotate $DBSNP_VCF ${DONOR}.ann.vcf > ${DONOR}.ann.dbsnp.vcf
+    java -Xmx30g -jar $SNPSIFT  annotate $COSMIC_VCF ${DONOR}.ann.dbsnp.vcf > ${DONOR}.ann.dbsnp.cosmic.vcf
+
+    module purge
+    ml load $HTSLIB_ML
+    bgzip ${DONOR}.ann.dbsnp.cosmic.vcf
+    tabix -p vcf ${DONOR}.ann.dbsnp.cosmic.vcf.gz
+    rm ${DONOR}.ann.vcf ${DONOR}.ann.dbsnp.vcf
+
+    module purge
+    module load $JAVA_ML
+    zcat ${DONOR}.ann.dbsnp.cosmic.vcf.gz | head -100 | grep '^##' > ${DONOR}.ann.dbsnp.cosmic.tsv
+    zcat ${DONOR}.ann.dbsnp.cosmic.vcf.gz | $SNPEFF_SCRIPTS/vcfEffOnePerLine.pl | java -Xmx30g -jar $SNPSIFT extractfields - CHROM POS ID REF ALT QUAL FILTER \\
+      \"ANN[*].ALLELE\" \\
+      \"ANN[*].EFFECT\" \\
+      \"ANN[*].IMPACT\" \\
+      \"ANN[*].GENE\" \\
+      \"ANN[*].GENEID\" \\
+      \"ANN[*].FEATURE\" \\
+      \"ANN[*].FEATUREID\" \\
+      \"ANN[*].BIOTYPE\" \\
+      \"ANN[*].RANK\" \\
+      \"ANN[*].HGVS_C\" \\
+      \"ANN[*].HGVS_P\" \\
+      \"ANN[*].CDNA_POS\" \\
+      \"ANN[*].CDNA_LEN\" \\
+      \"ANN[*].CDS_POS\" \\
+      \"ANN[*].CDS_LEN\" \\
+      \"ANN[*].AA_POS\" \\
+      \"ANN[*].AA_LEN\" \\
+      \"ANN[*].DISTANCE\" \\
+      \"ANN[*].ERRORS\" \\
+      CDA  \\
+      OTH \\
+      S3D \\
+      WTD  \\
+      dbSNPBuildID \\
+      SLO \\
+      NSF \\
+      R3 \\
+      R5 \\
+      NSN \\
+      G5A \\
+      COMMON \\
+      RS \\
+      RV \\
+      TPA \\
+      CFL \\
+      GNO \\
+      VLD \\
+      ASP \\
+      ASS \\
+      REF \\
+      U3 \\
+      U5 \\
+      TOPMED \\
+      WGT \\
+      MTP \\
+      LSD \\
+      NOC \\
+      DSS \\
+      SYN \\
+      KGPhase3 \\
+      CAF \\
+      VC \\
+      MUT \\
+      KGPhase1 \\
+      NOV \\
+      VP \\
+      SAO \\
+      GENEINFO \\
+      INT \\
+      G5 \\
+      OM \\
+      PMC \\
+      SSR \\
+      RSPOS \\
+      HD \\
+      PM \\
+      CDS \\
+      AA \\
+      GENE \\
+      STRAND \\
+      TRANSCRIPT \\
+      IS_CANONICAL \\
+      SO_TERM \\
+      TIER \\
+      HGVSP \\
+      HGVSG \\
+      HGVSC \\
+      SAMPLE_COUNT \\
+      LEGACY_ID >> ${DONOR}.ann.dbsnp.cosmic.tsv
+
+    gzip ${DONOR}.ann.dbsnp.cosmic.tsv
+    " >> ${DONOR}.sbatch
+
+    JOBID_haplotypecaller=$(sbatch --parsable --dependency=afterok:$use_dependencies ${DONOR}.sbatch)
+  
+  done
+  popd
+#+end_src
+
+
+* Generate SNP matrix for HoneyBADGER
+#+name: run_getSnpMats_cmd
+#+begin_src sh :session sh_metadata :results output silent :comments org :shebang "#!/bin/bash"
+  CWDIR=honeyBadger_snpMats
+  PDIR=$PWD
+  GETSNP=$PDIR/getSnpMat_for_HoneyBADGER.R
+  pushd $CWDIR
+  for DONOR in "${!donors_bam[@]}"; do
+    printf "\n\n####### Submitting honeyBadger jobs for $DONOR\n"
+    use_dependencies=${donors_dep[$DONOR]}
+    use_dependencies=${use_dependencies:1}
+    bam_list=${donors_bam[$DONOR]}
+    bam_list=${bam_list:1}
+    bai_list=${donors_bai[$DONOR]}
+    bai_list=${bai_list:1}
+
+    # bam list
+    echo $bam_list | tr "," "\n" > ${DONOR}.bamlist
+    echo $bai_list | tr "," "\n" > ${DONOR}.bailist
+
+    NCPU=6
+    let MEM_MB=1024*10
+
+    (
+    echo "#"\!/bin/bash
+    echo "#SBATCH --job-name=${DONOR}-${CWDIR}"
+    echo "#SBATCH --cpus-per-task=$NCPU"
+    echo "#SBATCH --mem-per-cpu=$MEM_MB"
+    echo "#SBATCH --time=24:00:00"
+    echo "#SBATCH --error=${DONOR}.%j.err"
+    echo "#SBATCH --output=${DONOR}.%j.out"
+    echo "
+    echo START \$(date +'%d/%m/%Y %H:%M:%S') 1>&2
+    echo SLURMD_NODENAME \$SLURMD_NODENAME 1>&2
+    module purge
+    module load gcc/8.2.0 $JAGS_ML $R_ML
+
+    Rscript $GETSNP ${DONOR}.bamlist ${DONOR}.bailist ${HBADGER_SNP} $NCPU ${DONOR}.SnpMat.rds
+
+    ") > ${DONOR}.sbatch
+    JOBID_getSnpMat=$(sbatch --parsable --dependency=afterok:$use_dependencies ${DONOR}.sbatch )
+  done
+  popd
+#+end_src

@@ -1,0 +1,661 @@
+---
+title: Analysis of mutations in HT29 and HT29_Li.M2
+author: Francesc Castro-Giner
+date: '`r format(Sys.Date(), "%B %d, %Y")`'
+output: workflowr::wflow_html
+editor_options:
+  chunk_output_type: console
+params:
+  date: '`r format(Sys.Date(), "%B %d, %Y")`'
+  output_dir: ./output/rnaseq/HT29-variant_calling
+---
+
+## Load libraries, additional functions and data
+
+Setup environment
+```{r setup, include=TRUE, warning=FALSE, message=FALSE}
+knitr::opts_chunk$set(results='asis', echo=TRUE, message=FALSE, warning=FALSE, error=FALSE, fig.align = 'center', dpi = 600, dev = c("png", "pdf"), engine.opts = list(bash = "-l"), fig.width = 3.5, fig.asp = 0.618)
+
+options(stringsAsFactors = FALSE)
+
+use_seed <- 1100101
+set.seed(use_seed)
+
+dir.create(params$output_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+Load packages
+```{r load-libraries}
+library(tidyverse)
+library(showtext)
+library(foreach)
+library(DT)
+library(knitr)
+library(magrittr)
+library(VariantAnnotation)
+```
+
+Load ggplot theme
+```{r ggplot-theme}
+source("./configuration/rmarkdown/ggplot_theme.R")
+```
+
+Set color palettes
+```{r, echo = FALSE}
+source("./configuration/rmarkdown/color_palettes.R")
+```
+
+
+Clean files generated in previous runs
+```{r clean-files}
+rmd_file <- current_input()
+if(!is.null(rmd_file)) {
+  figures_dir <- file.path('./docs/figure',rmd_file)
+  if(dir.exists(figures_dir)) {
+    unlink(file.path(figures_dir, "*"))
+  }
+}
+```
+
+
+## Data wrangling
+Load donor TSV files and filter somatic variants
+```{r build-tsv, eval = FALSE}
+tsv_files <- c(
+  `HT29` = './data/rnaseq/HT29/HT29.ann.dbsnp.cosmic.tsv.gz',
+  `HT29_Li.M2` = './data/rnaseq/HT29_Li.M2/HT29_Li.M2.ann.dbsnp.cosmic.tsv.gz'
+)
+
+donor <- names(tsv_files)[1]
+rna_tsv <- foreach(donor = names(tsv_files)) %do% {
+  res <- read_tsv(tsv_files[donor], comment = "##")
+  ## modify colnames
+  colnames(res) %<>% 
+    gsub('\\.\\.\\.', '', .) %>% 
+    gsub('\\[.*\\]', '', .) %>% 
+    make.names(unique = TRUE)
+  
+  ## modify data
+  res %<>% 
+    dplyr::rename(REF=REF4) %>% 
+    ## add ID to is.na(ID)==TRUE
+    mutate(ID = ifelse(
+      is.na(ID), 
+      paste0(CHROM, '.', POS, '_', REF, '.',ALT), 
+      ID)
+    ) %>% 
+    ## in ID, convert ';' to '.' to match VCF ID
+    mutate(
+      ID = gsub(';', '.', ID),
+      IDc = paste(ANN.GENE, ANN.HGVS_C),
+      IDp = paste(ANN.GENE, ANN.HGVS_P),
+      ANN.IMPACT = factor(ANN.IMPACT, levels = c('HIGH', 'MODERATE', 'LOW', 'MODIFIER')),
+      SAMPLE_COUNT = ifelse(is.na(SAMPLE_COUNT), 0, SAMPLE_COUNT)
+    ) %>% 
+    ## Annotate somatic
+    # - remove if more than 5% minor allele frequency in 1+ populations
+    # - present in COSMIC with two or more occurrences
+    mutate(somatic = ifelse(!G5 & SAMPLE_COUNT >= 1, TRUE, FALSE))
+
+  return(res)
+}
+names(rna_tsv) <- names(tsv_files)
+
+# Add Cancer Genes from OncoKB and keep only genes present in OncoKB
+onkokb <- read_tsv('./data/resources/OncoKB/cancerGeneList_20261029.tsv') %>% 
+  mutate(cancer_gene_list = TRUE)
+
+colnames(onkokb) <- paste0(
+  'onkokb_', 
+  janitor::make_clean_names(colnames(onkokb))
+  )
+
+i <- rna_tsv[[1]]
+tmp <- foreach(i = rna_tsv) %do%{
+  i %>% 
+    left_join(onkokb, by = c(ANN.GENE = 'onkokb_hugo_symbol')) %>% 
+    mutate(onkokb_cancer_gene_list = ifelse(
+      is.na(onkokb_cancer_gene_list), FALSE, 
+      onkokb_cancer_gene_list)
+      ) %>% 
+    filter(onkokb_cancer_gene_list == TRUE)
+}
+names(tmp) <- names(rna_tsv)
+rna_tsv <- tmp
+
+
+# Add Cancer Genes Census from COSMIC
+cgc <- read.delim('./data/resources/COSMIC/census_all.20231218.csv', sep = ",",
+                  check.names = FALSE) %>% 
+  janitor::clean_names() %>% 
+  dplyr::rename(
+         cgc_Hallmark = hallmark,
+         cgc_tumour_types_somatic = tumour_types_somatic,
+         cgc_tumour_types_germline = tumour_types_germline,
+         cgc_cancer_syndrome = cancer_syndrome,
+         cgc_tissue_type= tissue_type,
+         cgc_role_in_cancer = role_in_cancer
+         ) %>% 
+  dplyr::select(gene_symbol, starts_with('cgc_'))
+i <- rna_tsv[[1]]
+tmp <- foreach(i = rna_tsv) %do%{
+  i %>% 
+    left_join(cgc, by = c(ANN.GENE = 'gene_symbol'))
+}
+names(tmp) <- names(rna_tsv)
+rna_tsv <- tmp
+
+
+
+saveRDS(rna_tsv, file.path(params$output_dir, 'somatic_variants.tsv.rds'))
+```
+
+Load donor VCF files
+```{r build-vcf, eval = FALSE}
+if(!exists('rna_tsv'))
+  rna_tsv <- readRDS(file.path(params$output_dir, 'somatic_variants.tsv.rds'))
+
+vcf_files <- c(
+  `HT29` = './data/rnaseq/HT29/HT29.ann.dbsnp.cosmic.vcf.gz',
+  `HT29_Li.M2` = './data/rnaseq/HT29_Li.M2/HT29_Li.M2.ann.dbsnp.cosmic.vcf.gz'
+)
+
+rna_vcf <- foreach(donor = names(vcf_files)) %do% {
+  use_tsv <- rna_tsv[[donor]]
+  if(nrow(use_tsv) > 0) {
+    # Extract somatic positions from TSV data and convert to GRanges
+    gr_somatic <- rna_tsv[[donor]] %>% 
+      dplyr::rename(chrom = CHROM) %>% 
+      mutate(
+        start = POS - 1, 
+        end = POS + 1
+        ) %>% 
+      makeGRangesFromDataFrame(ignore.strand=TRUE)
+    
+    # Obtain VCF file
+    vcf_file <- vcf_files[[donor]]
+
+    # Load somatic positions from VCF file
+    res <- readVcf(vcf_file, 'GRCh38', gr_somatic)
+    
+    # Modify res
+    names(res) %<>% gsub(';', '.', .)
+  } else {
+    res <- NULL
+  }
+  res
+}
+names(rna_vcf) <- names(vcf_files)
+
+saveRDS(rna_vcf, file.path(params$output_dir, 'somatic_variants.vcf.rds'))
+```
+
+Load donor VCF files with union of variants from both donors
+```{r build-vcf-union, eval = FALSE}
+if(!exists('rna_tsv'))
+  rna_tsv <- readRDS(file.path(params$output_dir, 'somatic_variants.tsv.rds'))
+
+vcf_files <- c(
+  `HT29` = './data/rnaseq/HT29/HT29_regenotyped.vcf.gz',
+  `HT29_Li.M2` = './data/rnaseq/HT29_Li.M2/HT29_Li.M2.regenotyped.vcf.gz'
+)
+
+# Union of variants from both donors
+gr_union <- foreach(donor = names(rna_tsv), .combine = rbind) %do% {
+  rna_tsv[[donor]] %>% 
+    dplyr::rename(chrom = CHROM) %>% 
+    mutate(
+      start = POS - 1, 
+      end = POS + 1
+    ) %>% 
+    dplyr::select(chrom, start, end)
+} %>% 
+  unique %>% 
+  makeGRangesFromDataFrame(ignore.strand=TRUE)
+# Merge overlapping ranges
+gr_union <- reduce(gr_union)
+
+
+# Extract VCFs from the union of variants
+donor <- 'HT29'
+vcf_union <- foreach(donor = names(vcf_files)) %do% {
+  # Obtain VCF file
+  vcf_file <- vcf_files[[donor]]
+  
+  # Load somatic positions from VCF file
+  res <- readVcf(vcf_file, 'GRCh38', gr_union)
+  
+  # Modify res
+  names(res) %<>% gsub(';', '.', .)
+  
+  # Extract coverage stats
+  n_cov_10x <- data.frame(
+    apply(geno(res)$DP, 1, function(x) sum(x >= 10))
+    ) %>% set_names(paste0(donor, "_n_cov_10x"))
+  
+  n_cov_5x <- data.frame(
+    apply(geno(res)$DP, 1, function(x) sum(x >= 5))
+    ) %>% set_names(paste0(donor, "_n_cov_5x"))
+  
+  # Extract ALT allele counts
+  AD <- geno(res)$AD
+  extract_ad_allele <- function(x, allele_index) {
+    x <- unlist(x, use.names = FALSE)
+    
+    if (
+      length(x) < allele_index ||
+      all(is.na(x)) ||
+      is.na(x[allele_index])
+    ) {
+      return(NA_real_)
+    }
+    
+    as.numeric(x[allele_index])
+  }
+  alt_count <- matrix(
+    vapply(
+      AD,
+      extract_ad_allele,
+      numeric(1),
+      allele_index = 2L
+    ),
+    nrow = nrow(AD),
+    ncol = ncol(AD),
+    dimnames = dimnames(AD)
+  )
+  dp_alt <- apply(alt_count, 1, sum, na.rm = TRUE)
+  p_samples_alt <- apply(alt_count, 1, function(x) sum(x > 0, na.rm = TRUE) / sum(!is.na(x)))
+  p_samples_alt <- ifelse(is.na(p_samples_alt), 0, p_samples_alt)
+  alt_df <- data.frame(
+    dp_alt = dp_alt,
+    p_samples_alt = p_samples_alt
+  ) 
+  colnames(alt_df) <- paste0(donor, '_', colnames(alt_df))
+  
+  # Create output data.frame
+  rr_df <- rowRanges(res) %>% data.frame %>% dplyr::select(seqnames, start, end)
+  info(res) %>% 
+    data.frame %>% 
+    set_names(paste0(colnames(.), "_", donor)) %>% 
+    mutate(
+     ID = names(res)
+    ) %>% 
+    cbind(rr_df, .)  %>% 
+    cbind(., n_cov_10x)   %>% 
+    cbind(., n_cov_5x) %>% 
+    cbind(., alt_df)
+}
+names(vcf_union) <- names(vcf_files)
+cols_by <- intersect(names(vcf_union[[1]]), names(vcf_union[[2]]))
+union_variants_info <- full_join(vcf_union[[1]], vcf_union[[2]], by = cols_by) %>% 
+  # IF DP is NA, it means that coverage is 0
+  mutate(
+    DP_HT29 = ifelse(is.na(DP_HT29), 0, DP_HT29),
+    DP_HT29_Li.M2 = ifelse(is.na(DP_HT29_Li.M2), 0, DP_HT29_Li.M2),
+    HT29_n_cov_10x = ifelse(is.na(HT29_n_cov_10x), 0, HT29_n_cov_10x),
+    HT29_Li.M2_n_cov_10x = ifelse(is.na(HT29_Li.M2_n_cov_10x), 0, HT29_Li.M2_n_cov_10x),
+    HT29_n_cov_5x = ifelse(is.na(HT29_n_cov_5x), 0, HT29_n_cov_5x),
+    HT29_Li.M2_n_cov_5x = ifelse(is.na(HT29_Li.M2_n_cov_5x), 0, HT29_Li.M2_n_cov_5x)
+  )
+
+
+saveRDS(union_variants_info, file.path(params$output_dir, 'union_variants_info.rds'))
+```
+
+
+Load data variants data after processing
+```{r load-data}
+rna_tsv <- readRDS(file.path(params$output_dir, 'somatic_variants.tsv.rds'))
+rna_vcf <- readRDS(file.path(params$output_dir, 'somatic_variants.vcf.rds'))
+uvars_info <- readRDS(file.path(params$output_dir, 'union_variants_info.rds'))
+```
+
+Filter variant table for somatic variants
+```{r rna-somatic-deleterious-strict-txomic-data}
+# Select variants per donor
+rna_somatic_var_list <- foreach(donor = names(rna_tsv)) %do% {
+  use_var_annot <- rna_tsv[[donor]]
+  # Filter variants 
+  use_variants <- use_var_annot %>% 
+    # filter(G5 == FALSE) %>% 
+    filter(is.na(COMMON)) %>% 
+    filter(ANN.IMPACT %in% c('HIGH', 'MODERATE')) %>% 
+    filter(!grepl('^HLA', ANN.GENE)) %>%
+    filter(SAMPLE_COUNT >= 1) %>% 
+    pull(ID) %>% unique
+}
+names(rna_somatic_var_list) <- names(rna_tsv)
+
+# Select variant info per donor
+nmut_donor <- lapply(rna_somatic_var_list, length) %>% unlist()
+rna_somatic_var_data <- foreach(donor = names(rna_tsv)) %do% {
+  use_vcf <- rna_vcf[[donor]]
+  use_snpmat <- genotypeToSnpMatrix(use_vcf)
+  use_var_annot <- rna_tsv[[donor]]
+  use_variants <- rna_somatic_var_list[[donor]]
+  
+  # Extract Genotypes
+  use_geno <- use_snpmat$genotypes %>% data.frame
+  
+  # Extract DP (Approximate read depth) 
+  use_dp <- geno(use_vcf)$DP
+  use_dp[is.na(use_dp)] <- 0
+  use_dp <- use_dp[colnames(use_snpmat$genotypes),] %>% data.frame(check.names = FALSE)
+  use_dp <- t(use_dp)
+  
+  # Extract AD (allelic depths) for the ref and alt alleles in the order listed 
+  use_ad0 <- geno(use_vcf)$AD
+  use_ad0 <- use_ad0[use_variants,,drop = FALSE]
+  use_ad <- apply(use_ad0, 2, function(xi) {
+    x <- xi[[1]]
+    res_i <- foreach(x = xi) %do% {
+      if(length(x) >= 2) {
+        res <- unlist(x) %>% paste(collapse = ',')
+      } else {
+        res <- NA
+      }
+      if(grepl("^NA", res))
+        res <- NA
+      res
+    }
+    unlist(res_i)
+  })
+  if(length(use_variants) == 1) {
+    use_ad <- as.matrix(use_ad) %>% t()
+  }
+  rownames(use_ad) <- rownames(use_ad0)
+  use_ad <- use_ad %>% data.frame(check.names = FALSE)
+  use_ad <- t(use_ad)
+  
+  # Extract Allelic proportion from AD (allelic depths) for the ref and alt alleles in the order listed 
+  use_ad0 <- geno(use_vcf)$AD
+  use_ad0 <- use_ad0[use_variants,,drop = FALSE]
+  # xi <- use_ad0[,2]
+  use_ap <- apply(use_ad0, 2, function(xi) {
+    x <- xi[[1]]
+    res_i <- foreach(x = xi) %do% {
+      if(length(x) >= 2) {
+        x[2] / sum(x)
+      } else {
+        NA
+      }
+    }
+    unlist(res_i)
+  }) 
+  if(length(use_variants) == 1) {
+    use_ap <- as.matrix(use_ap) %>% t()
+  }
+  rownames(use_ap) <- rownames(use_ad0)
+  use_ap <- use_ap %>% data.frame(check.names = FALSE)
+  use_ap <- t(use_ap)
+
+  # Filter variants 
+  use_geno <- use_geno[,use_variants, drop = FALSE]
+  use_ad <- use_ad[,use_variants, drop = FALSE]
+  use_ap <- use_ap[,use_variants, drop = FALSE]
+  use_dp <- use_dp[,use_variants, drop = FALSE]
+  
+  # Sort Annot by column order in use_geno
+  # use_var_annot <- use_var_annot[match(colnames(use_geno), use_var_annot$ID),]
+  use_var_annot <- use_var_annot %>% 
+    filter(ID %in% colnames(use_geno))
+  # colnames(use_geno)[colnames(use_geno) != use_var_annot$ID]
+  
+  # # Filter variants by QUAL
+  # use_variants <- use_var_annot %>% filter(QUAL >= 20) %>% 
+  #   pull(ID) %>% unique
+  # # table(use_variants %in% colnames(use_geno))
+  # use_geno <- use_geno[,use_variants]
+  
+  # Sort Annot by column order in use_geno
+  # use_var_annot <- use_var_annot[match(colnames(use_geno), use_var_annot$ID),]
+  # colnames(use_geno)[colnames(use_geno) != use_var_annot$ID]
+  
+  # New variant names
+  gene_info <- use_var_annot %>% 
+    dplyr::select(ID, ANN.GENE, ANN.HGVS_C, ANN.HGVS_P) %>% 
+    unique %>% 
+    mutate(
+      newID = paste(ANN.GENE, ANN.HGVS_P)
+    ) %>% 
+    filter(ID %in% colnames(use_geno))
+  
+  # gene_info %>% filter(ID == 'rs1799943.COSV61525225')
+  
+  # Some ID are repeated in the annotation (eg.:same variant in overlapping genes)
+  # Duplicate columns from use_geno to match annotation
+  use_geno <- use_geno[,gene_info$ID, drop = FALSE]
+  colnames(use_geno) <- gene_info$newID
+  use_ad <- use_ad[,gene_info$ID, drop = FALSE]
+  colnames(use_ad) <- gene_info$newID
+  use_ap <- use_ap[,gene_info$ID, drop = FALSE]
+  colnames(use_ap) <- gene_info$newID
+  use_dp <- use_dp[,gene_info$ID, drop = FALSE]
+  colnames(use_dp) <- gene_info$newID
+  # 
+  # # Remove samples
+  # samples_to_keep <- setdiff(rownames(use_geno), samples_to_remove)
+  # # if(length(samples_to_keep) > 1) {
+  #   use_geno <- use_geno[samples_to_keep,, drop = FALSE]
+  #   use_ad <- use_ad[samples_to_keep,, drop = FALSE]
+  #   use_ap <- use_ap[samples_to_keep,, drop = FALSE]
+  #   use_dp <- use_dp[samples_to_keep,, drop = FALSE]
+  # # }
+  # 
+  # Additional filtering of variants based on frequency in the donor
+  use_variants_freq <- colSums(use_geno != '00') > 0
+  use_geno <- use_geno[,use_variants_freq, drop = FALSE]
+  use_ad <- use_ad[,use_variants_freq, drop = FALSE]
+  use_ap <- use_ap[,use_variants_freq, drop = FALSE]
+  use_dp <- use_dp[,use_variants_freq, drop = FALSE]
+  
+  use_mut_stats <- data.frame(
+    n_samples = nrow(use_geno),
+    n_mutated = apply(use_geno, 2, function(x) sum(x != '00')),
+    p_mutated = apply(use_geno, 2, function(x) sum(x != '00') / length(x))#,
+    # n_cov_10x = apply(use_dp, 2, function(x) sum(x >= 10))
+  )
+  
+  res <- list(
+      geno = use_geno,
+      ad = use_ad,
+      ap = use_ap,
+      dp = use_dp,
+      stats = use_mut_stats
+    )
+  
+  rm(use_vcf, use_snpmat, use_var_annot, use_geno)
+  
+  res
+}
+names(rna_somatic_var_data) <-  names(rna_tsv)
+```
+
+
+
+Combine HT29 and HT29_Li.M2 variants into a single data frame
+```{r combine-tsv}
+rna_tsv_combined <- foreach(donor = names(rna_tsv), .combine = rbind) %do% {
+  rna_tsv[[donor]] %>% 
+    mutate(donor = donor) %>% 
+    dplyr::select(donor, GENE, ID, CHROM, POS, REF, ALT, AA, ANN.HGVS_C, ANN.HGVS_P, ANN.EFFECT, ANN.IMPACT,
+                  onkokb_cancer_gene_list, cgc_Hallmark, cgc_role_in_cancer, cgc_tumour_types_somatic) %>% 
+    unique %>% 
+    mutate(
+      IDc = paste(GENE, ANN.HGVS_C),
+      IDp = paste(GENE, ANN.HGVS_P)
+    )
+    
+}
+
+# Add donors as separate columns with TRUE/FALSE for mutation presence
+rna_tsv_combined %<>%
+  mutate(mutated = TRUE) %>%
+  pivot_wider(
+    id_cols = c(
+      GENE, CHROM, ID, POS, REF, ALT, AA,
+      IDc, IDp,
+      ANN.HGVS_C, ANN.HGVS_P, ANN.EFFECT, ANN.IMPACT,
+      onkokb_cancer_gene_list, cgc_Hallmark,
+      cgc_role_in_cancer, cgc_tumour_types_somatic
+    ),
+    names_from = donor,
+    values_from = mutated,
+    values_fill = FALSE
+  )
+
+# Add coverage info from the union VCF
+uvars_dp <- uvars_info %>% 
+  dplyr::select(seqnames, start, end, starts_with('DP_'), 
+                ends_with('_n_cov_10x'), ends_with('_n_cov_5x'), 
+                ends_with('_alt')) %>% 
+  unique %>% 
+  pivot_longer(
+    cols = c('start', 'end'),
+    names_to = 'coord_type',
+    values_to = 'POS'
+  ) %>% 
+  dplyr::select(-coord_type) %>% 
+  unique %>% 
+  group_by(seqnames, POS) %>%
+  summarise(
+    across(starts_with('DP_'), max, na.rm = TRUE),
+    across(ends_with('_n_cov_10x'), max, na.rm = TRUE),
+    across(ends_with('_n_cov_5x'), max, na.rm = TRUE), 
+    across(ends_with('_dp_alt'), max, na.rm = TRUE), 
+    across(ends_with('_samples_alt'), max, na.rm = TRUE), 
+    .groups = 'drop')
+
+rna_tsv_combined <- rna_tsv_combined %>% 
+  right_join(
+    uvars_dp,
+    by = c('CHROM' = 'seqnames', 'POS' = 'POS')
+  )
+
+
+# At mutation stats at donor level
+mut_stats_combined <- foreach(donor = names(rna_somatic_var_data)) %do% {
+  use_stats <- rna_somatic_var_data[[donor]]$stats
+  use_stats$IDp <- rownames(use_stats)
+  use_stats %>% 
+    rename_all(function(x) paste0(donor, "_", x))
+}
+names(mut_stats_combined) <- names(rna_somatic_var_data)
+rna_tsv_combined %<>% 
+  left_join (mut_stats_combined[['HT29']], by = c('IDp' = 'HT29_IDp')) %>% 
+  left_join (mut_stats_combined[['HT29_Li.M2']], by = c('IDp' = 'HT29_Li.M2_IDp'))
+```
+
+Define gain and lost mutations
+```{r deine-diff-mutations}
+mutations_new <- rna_tsv_combined %>%
+  # Positive filter
+  filter(HT29_Li.M2) %>% 
+  filter(HT29_Li.M2_n_cov_10x >= 5) %>% 
+  filter(HT29_Li.M2_p_mutated >= 0.5) %>%
+  filter(HT29_Li.M2_dp_alt >= 5) %>%
+  # Negative filter
+  filter(!HT29) %>% 
+  filter(HT29_n_cov_10x >= 5) %>% 
+  filter(DP_HT29 >= 50) %>%
+  filter(HT29_dp_alt <= 1) %>%
+  # Variant annotation filter
+  filter(ANN.IMPACT %in% c('HIGH', 'MODERATE')) %>%
+  data.frame
+
+mutations_lost <- rna_tsv_combined %>%
+  # Positive filter
+  filter(HT29) %>% 
+  filter(HT29_n_cov_10x >= 5) %>% 
+  filter(HT29_p_mutated >= 0.5) %>%
+  filter(HT29_dp_alt >= 5) %>%
+  # Negative filter
+  filter(!HT29_Li.M2) %>% 
+  filter(HT29_Li.M2_n_cov_10x >= 5) %>% 
+  filter(DP_HT29_Li.M2 >= 50) %>%
+  filter(HT29_Li.M2_dp_alt <= 1) %>%
+  # Variant annotation filter
+  filter(ANN.IMPACT %in% c('HIGH', 'MODERATE')) %>%
+  data.frame
+
+
+# add intersection of genes
+mutations_new %<>% mutate(`Overlap with lost` = GENE %in% mutations_lost$GENE)
+mutations_lost %<>% mutate(`Overlap with new` = GENE %in% mutations_new$GENE)
+# 
+# x <- mutations_new %>% 
+#   mutate(
+#     change = paste(REF, ALT, sep = '>'),
+#     change_collapsed = case_when(
+#       change %in% c('C>T', 'G>A') ~ 'C>T/G>A',
+#       change %in% c('T>C', 'A>G') ~ 'T>C/A>G',
+#       change %in% c('C>A', 'G>T') ~ 'C>A/G>T',
+#       change %in% c('T>A', 'A>T') ~ 'T>A/A>T',
+#       change %in% c('C>G', 'G>C') ~ 'C>G/G>C',
+#       change %in% c('T>G', 'A>C') ~ 'T>G/A>C',
+#       TRUE ~ change
+#     ))
+# table(x$change_collapsed, x$gene_in_lost)
+# table(x$change, x$gene_in_lost) %>% prop.table(2)
+```
+
+## Canonical mutations in HT29 and HT29_Li.M2
+
+- BRAF	p.Val600Glu (V600E)	Valine 600 → Glutamic acid
+- TP53	p.Arg273His (R273H)	Arginine 273 → Histidine
+- APC	p.Glu853Ter* (E853*)*	Glutamic acid 853 → Stop codon
+- SMAD4	p.Gln311Ter* (Q311*)*	Glutamine 311 → Stop codon
+
+```{r table-canonical-mutations}
+# Gene	HGVS Protein Notation	Long Format
+# BRAF	p.Val600Glu (V600E)	Valine 600 → Glutamic acid
+# TP53	p.Arg273His (R273H)	Arginine 273 → Histidine
+# APC	p.Glu853Ter* (E853*)*	Glutamic acid 853 → Stop codon
+# SMAD4	p.Gln311Ter* (Q311*)*	Glutamine 311 → Stop codon
+# * The exact APC and SMAD4 mutations reported for HT29 can vary somewhat among databases and sequencing efforts because these genes may harbor multiple truncating events, copy-number alterations, or annotation differences. In contrast, BRAF p.Val600Glu and TP53 p.Arg273His are very consistently reported across COSMIC, CCLE, DepMap, and the literature.
+
+canonical_mutations <- c(BRAF = 'p.Val600Glu', TP53 = 'p.Arg273His', APC = 'p.Glu853*', SMAD4 = 'p.Gln311*')
+rna_tsv_combined %>% 
+  filter(ANN.HGVS_P  %in% canonical_mutations) %>% 
+  data.frame %>% 
+  dplyr::select(
+    GENE, ANN.HGVS_P, ANN.EFFECT, ANN.IMPACT, 
+    HT29, HT29_n_cov_5x, HT29_n_cov_10x, HT29_dp_alt, HT29_p_mutated,
+    HT29_Li.M2, HT29_Li.M2_n_cov_5x, HT29_Li.M2_n_cov_10x, HT29_Li.M2_dp_alt, HT29_Li.M2_p_mutated
+  ) %>%
+  datatable(.,
+            rownames = FALSE,
+            filter = 'top',
+            caption = 'Canonical mutations from HT29',
+            extensions = 'Buttons',
+            options = list(
+              dom = 'Blfrtip',
+              buttons = c('csv', 'excel')
+            )) %>% 
+  formatRound(c('HT29_p_mutated', 'HT29_Li.M2_p_mutated'), digits = 3)
+```
+
+
+## New mutations
+```{r table-new-mutations}
+mutations_new %>% 
+  mutate(
+    cgc_colon = ifelse(grepl('colo', cgc_tumour_types_somatic, ignore.case = TRUE), TRUE, FALSE),
+  ) %>% 
+  dplyr::select(
+    GENE, `Overlap with lost`, ID, ANN.HGVS_P, ANN.EFFECT, ANN.IMPACT, 
+    starts_with('cgc_'),
+    HT29, HT29_n_cov_5x, HT29_n_cov_10x, HT29_dp_alt, HT29_p_mutated,
+    HT29_Li.M2, HT29_Li.M2_n_cov_5x, HT29_Li.M2_n_cov_10x, HT29_Li.M2_dp_alt, HT29_Li.M2_p_mutated
+  ) %>%
+  datatable(.,
+            rownames = FALSE,
+            filter = 'top',
+            caption = 'Canonical mutations from HT29',
+            extensions = 'Buttons',
+            options = list(
+              dom = 'Blfrtip',
+              buttons = c('csv', 'excel')
+            )) %>% 
+  formatRound(c('HT29_p_mutated', 'HT29_Li.M2_p_mutated'), digits = 3)
+```

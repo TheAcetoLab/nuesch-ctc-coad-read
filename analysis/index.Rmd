@@ -12,6 +12,9 @@ editor_options:
 
 - [Exploratory analysis](xenograft-rnaseq-exploratory.html)
 - [Differential expression](xenograft-rnaseq-deg-donor.html)
+- [Variant calling](HT29-variant_calling.html)
+- [Survival analysis usign TCGA](HT29_Li.M2-signatures-individual_genes-tcga-xena.html)
+
 
 ## HT29_Li.M2
 
@@ -21,3 +24,13 @@ editor_options:
 
 - [Exploratory analysis](patient_tx031-rnaseq-exploratory.html)
 
+## External data
+### Patient CTCs from colorectal patients (PRJNA759644)
+Analysis of CTCs from patients with colorectal cancer (CRC) from PRJNA759644 (publication : [PMC8507666](https://pmc.ncbi.nlm.nih.gov/articles/PMC8507666/))
+
+- [Data analysis from PRJNA759644](PRJNA759644-rnaseq-exploratory.html)
+
+### Spatial Transcriptomics
+Analysis of Visium HD data from illumina (https://www.nature.com/articles/s41588-025-02193-3; https://www.10xgenomics.com/platforms/visium/product-family/dataset-human-crc)
+
+- [Spatial transcriptomics analysis](visium-human-crc-analysis.html)

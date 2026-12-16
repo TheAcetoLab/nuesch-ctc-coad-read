@@ -112,22 +112,26 @@ p_thrs <- 0.05
 for(i in names(dge_list)) {
   cat("#### Comparison:", i, "\n\n")
   # cat(dge_list[[i]]$comparison, "\n\n")
-  x <- dge_list[[i]]$results
+  x <- dge_list[[i]]$results %>% 
+    mutate(
+      direction = ifelse(logFC > 0, 'Up', 'Down'),
+      direction = ifelse(FDR > p_thrs, 'ns', direction)
+    )
   
   # Labelled plot
   res <- plot.volcano(
     x$logFC, 
     x$FDR, 
     label = x$gene_name, 
-    label.size = 1, point.size = 0.8,
-    fill.palette = c("gray80", "red"), 
+    label.size = 1, point.size = 0.8, point.alpha = 0.5,
+    fill.by = "direction",
+    fill.palette = c(ns = "gray80", up = "#f46d43", down = "#74add1"), 
     top.labels = 20, 
     pval.thr = p_thrs, 
     hline.color =  'grey60', hline.type = 2, hline.size = 0.1167156,
     rasterize = TRUE) +
     geom_vline(xintercept = 0, linetype = 2, linewidth = 0.1167156, color = 'grey60')
   print(res)
-  
   cat("\n\n")
   
   # Un-labelled plot
@@ -135,8 +139,9 @@ for(i in names(dge_list)) {
     x$logFC, 
     x$FDR, 
     label = x$gene_name, 
-    label.size = 1, point.size = 0.8,
-    fill.palette = c("gray80", "red"), 
+    label.size = 1, point.size = 0.8, point.alpha = 0.5,
+    fill.by = "direction",
+    fill.palette = c(ns = "gray80", up = "#f46d43", down = "#74add1"), 
     top.labels = 0, 
     pval.thr = p_thrs, 
     hline.color =  'grey60', hline.type = 2, hline.size = 0.1167156,

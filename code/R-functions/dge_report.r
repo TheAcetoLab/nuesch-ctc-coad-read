@@ -14,7 +14,7 @@
 #'
 
 plot.volcano <- function(x, y, label = NULL, annot = NULL, y.lab = expression(paste("-lo", g[10],"(Adjusted P value)")), x.lab = expression(paste("lo", g[2],"(Fold change)")),
-                         pval.thr = 0.05, top.labels = 10, selected.labels = NULL, point.size = 2, point.alpha = 0.3,
+                         logFC.thr = 0, pval.thr = 0.05, top.labels = 10, selected.labels = NULL, point.size = 2, point.alpha = 0.3,
                          point.stroke = 0.01, point.shape = 21, point.colour = 'white', show.legend = FALSE,
                          label.size = 2, fill.palette = c("gray60", "red"), hline.type = 2, hline.size = 1, hline.color =  'grey60',
                          fill.by = "is.significant", fill.title = NULL, symmetric = TRUE,
@@ -37,7 +37,12 @@ plot.volcano <- function(x, y, label = NULL, annot = NULL, y.lab = expression(pa
     data.frame %>%
     dplyr::mutate(
       is.significant = y <= pval.thr,
-      y = -log10(y)
+      y = -log10(y),
+      direction = case_when (
+        x > logFC.thr & y >= -log10(pval.thr) ~ "up",
+        x < -logFC.thr & y >= -log10(pval.thr) ~ "down",
+        TRUE ~ "ns"
+      )
     )
 
   # Add annotation
@@ -58,7 +63,7 @@ plot.volcano <- function(x, y, label = NULL, annot = NULL, y.lab = expression(pa
   # Arrange by annotation, in a way that some group of points are brought to the top of the point clouds
   if(!is.null(annot))
     dat <- dat %>%
-    dplyr::arrange(annot)
+      dplyr::arrange(annot)
 
   # Check for errors
   if(!is.null(fill.by)){

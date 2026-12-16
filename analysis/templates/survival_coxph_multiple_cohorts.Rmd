@@ -1,0 +1,172 @@
+
+<!-- To be compatible with workflowr, we need to specify the absolute directory under which the plots are generated, otherwise they will be saved into figure/<basename>.Rmd/<chunk-name>.<extension. and not visible in the html document: https://github.com/workflowr/workflowr/issues/111 -->
+```{r {{chunk_prefix}}-template-options, include = FALSE}
+knitr::opts_knit$set(
+  base.dir = "docs"
+  )
+```
+
+### Statistical table
+```{r {{chunk_prefix}}-coxph-stats}
+use_cox_data %>% 
+  datatable( 
+          rownames = FALSE, 
+          filter = 'top', 
+          caption = 'Cox P-H results',
+          extensions = 'Buttons', 
+          options = list(
+            dom = 'Blfrtip',
+            buttons = c('csv', 'excel')
+          )) %>% 
+  formatRound(columns = c('HR', 'std.error', 'conf.low', 'conf.high'), digits = 2) %>%
+  formatSignif(columns = c('p.value'), digits = 3)
+
+# use_cox_data %>% 
+#   mutate(
+#     across(c(HR, std.error, conf.low, conf.high), ~ round(.x, 2)),
+#     p.value = format(p.value, digits = 3)
+#     ) %>%
+#   arrange(p.value) %>% 
+#   kbl(caption = 'Cox P-H results') %>% 
+#   kable_paper(bootstrap_options = c("striped", "hover", "condensed"), full_width = F)
+
+```
+
+### Between-studies heterogeneity
+
+The between study heterogeneity is summarized by the I² statistic, which quantifies the percentage of total variability in effect sizes that is not caused by sampling error. I² values of 25%, 50%, and 75% are considered low, moderate, and high, respectively. The Cochran's *Q* statistic is a test of the null hypothesis that all studies in the meta-analysis share a common effect size. A significant Q statistic indicates that the effect size is not consistent across studies. High heterogenity reflects the fact that effect size is not comparable across studies.
+```{r {{chunk_prefix}}-coxph-heterogeneity}
+data.frame(
+  I2 = map(use_meta, 'I2') |> unlist(),
+  Q = map(use_meta, 'Q') |> unlist() |> round(2),
+  pval.Q = map(use_meta, 'pval.Q') |> unlist() |> format.pval(2)
+) |> 
+  mutate(
+    I2 = paste0(100*round(I2, 2), '%')
+  ) %>% 
+  kbl(caption = 'Heterogeneity between studies', align = "lll") %>%
+  kable_paper(bootstrap_options = c("striped", "hover", "condensed"), full_width = F)
+```
+
+
+
+### Forest plot
+
+Forest plot showing HR and 95%CI for each study. The size of the square point is determined by the weight of the effect size in the meta-analysis. The diamond shape at the bottom of the plot represents the average effect calculated using meta-analysis.
+```{r {{chunk_prefix}}-coxph-forest-plot, fig.width = 5.2, fig.asp = 1.5}
+for(g in names(use_meta)){
+  cat("####", g, "\n\n")
+  meta::forest(
+    use_meta[[g]],
+    sortvar = TE,
+    # sortvar = studlab,
+    prediction = FALSE, 
+    print.tau2 = FALSE,
+    leftcols = c("studlab", "effect", "ci"),
+    leftlabs = c("Study", "HR", "95%CI"),
+    layout = "JAMA",
+    fontsize = 5,
+    xlab = 'HR'
+  )
+  cat("\n\n")
+}
+```
+
+
+### Forest plot with ggplot
+
+Forest plot showing HR and 95%CI for each study created by ggplot. The size of the circle point is determined by the weight of the effect size in the meta-analysis. The diamond shape at the bottom of the plot represents the average effect calculated using meta-analysis.
+<!-- TODO: Add subchunkify adjusting plot size to number of projects -->
+```{r {{chunk_prefix}}-coxph-ggplot-forestplot, fig.width = 2, fig.asp = 0.6}
+for(g in names(use_meta)){
+  cat("####", g, "\n\n")
+  
+  chunk_data <- use_cox_data %>%
+    filter(module_name == g) |> 
+    mutate(project_id = gsub("TCGA-", "", project_id)) %>% 
+    arrange(HR)
+  
+  project_ord <- chunk_data %>% 
+    pull(project_id)
+  
+  use_meta_sum <- summary(use_meta[[g]])
+  
+  meta_weight <- data.frame(
+    project_id = gsub("TCGA-", "", use_meta_sum$studlab),
+    w.fixed = use_meta_sum$w.fixed,
+    w.pct = 100* use_meta_sum$w.fixed / sum(use_meta_sum$w.fixed)
+  )
+  
+  chunk_data %<>% left_join(meta_weight)
+  
+  cox_meta <- data.frame(
+    project_id = 'Total',
+    gene_name = g,
+    HR = exp(use_meta_sum$random$TE),
+    p.value = use_meta_sum$random$p,
+    std.error = use_meta_sum$random$seTE,
+    conf.low = exp(use_meta_sum$random$lower),
+    conf.high = exp(use_meta_sum$random$upper),
+    w.fixed = NA,
+    w.pct = 2*max(chunk_data$w.pct)
+  )
+  
+  cox_empty <- data.frame(
+    project_id = '',
+    gene_name = g,
+    HR = NA,
+    p.value = 1,
+    std.error = 0,
+    conf.low = 1,
+    conf.high = 1,
+    w.fixed = NA,
+    w.pct = 0
+  )
+  
+  chunk_data <- chunk_data |> 
+    bind_rows(cox_meta) %>%
+    bind_rows(cox_empty) %>%
+    mutate(
+      project_id = factor(project_id, levels= c('Total', '', project_ord)),
+      project_type = ifelse(project_id == 'Total', 'Total', 'Project'),
+      FDR = p.adjust(p.value, method = 'BH'),
+      logP = -log10(p.value),
+      logP = ifelse(logP > 10, 10 , logP),
+      logFDR = -log10(FDR),
+      logFDR = ifelse(logFDR > 10, 10 , logFDR)
+    )
+  
+  plot_res <- chunk_data %>%
+    ggplot(aes(HR, project_id,
+               size = w.pct,
+               shape = project_type)
+    ) +
+    geom_point() +
+    geom_linerange(aes(xmin=conf.low, xmax=conf.high), 
+                   linewidth = 1/2,
+                   show.legend = FALSE) +
+    geom_vline(xintercept = 1, linetype = 'dotted') +
+    scale_shape_manual(values = c(Project = 16, Total = 18)) +
+    scale_size_continuous(range = c(1, 3)
+                          # breaks = c(0.1, 0.5, 1, 2, 5, 10),
+    ) +
+    scale_x_continuous(trans = 'log2',
+                       breaks = c(0.1, 0.5, 1, 2, 5, 10),
+                       labels = as.character(c(0.1, 0.5, 1, 2, 5, 10))) +
+    theme(
+      axis.line.y = element_blank(),
+      axis.ticks.y = element_blank()
+    ) +
+    labs(
+      x = 'HR',
+      y = '',
+      # size = expression(paste("-lo", g[10],"(P value)")),
+      size = "Weight %",
+    ) +
+    guides(
+      shape = 'none'
+    )
+  print(plot_res)
+  cat("\n\n")
+}
+```

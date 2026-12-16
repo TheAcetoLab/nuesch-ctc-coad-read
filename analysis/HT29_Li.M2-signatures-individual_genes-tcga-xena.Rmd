@@ -1,0 +1,639 @@
+---
+title: Survival analysis in TCGA
+subtitle: Analysis DSS
+author: Francesc Castro-Giner
+date: '`r format(Sys.Date(), "%B %d, %Y")`'
+output: workflowr::wflow_html
+editor_options:
+  chunk_output_type: console
+params:
+  data_dir: ./data/resources/UCSCXena/SummarizedExperiment
+  donor: NULL
+  output_dir: ./output/rnaseq/HT29_Li.M2/exploratory/survial_coadread_signature
+  markers_file: ./output/rnaseq/HT29_Li.M2/exploratory/dge-cluster_rmpc1.rds
+  time_var: DSS.time
+  event_var: DSS
+  min_event_n: 3
+  min_surv_n: 20
+  max_time_years: 5
+  msigdb_dir: ./data/resources/MSigDB
+  msigdb_vs: v2026.1.Hs
+---
+
+## Load libraries, additional functions and data
+
+Setup environment
+```{r setup, include=TRUE, warning=FALSE, message=FALSE}
+knitr::opts_chunk$set(results='asis', echo=TRUE, message=FALSE, warning=FALSE, error=FALSE, fig.align = 'center', fig.width = 3.5, fig.asp = 0.618, dpi = 600, dev = c("png", "pdf"), engine.opts = list(bash = "-l"))
+
+options(stringsAsFactors = FALSE)
+
+use_seed <- 1100101
+
+set.seed(use_seed)
+
+dir.create(params$output_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+Load packages
+```{r load-libraries}
+library(tidyverse)
+library(knitr)
+library(foreach)
+library(SummarizedExperiment)
+library(survival)
+library(gtsummary)
+library(ggsurvfit)
+library(survminer)
+library(meta)
+library(magrittr)
+library(GSVA)
+library(kableExtra)
+library(DT)
+library(GSEABase)
+```
+
+Load ggplot theme
+```{r ggplot-theme, include=TRUE}
+source("./configuration/rmarkdown/ggplot_theme.R")
+```
+Set color palettes
+```{r, echo = FALSE}
+source("./configuration/rmarkdown/color_palettes.R")
+```
+
+Clean files generated in previous runs
+```{r clean-files}
+rmd_file <- current_input()
+if(!is.null(rmd_file)) {
+  figures_dir <- file.path('./docs/figure',rmd_file)
+  if(dir.exists(figures_dir)) {
+    unlink(file.path(figures_dir, "*"))
+  }
+}
+```
+
+## Data wrangling
+
+Initialize gene_sets variable
+```{r dw-gene_sets}
+gene_sets <- list()
+```
+
+
+Generate signatures based on differential expression . For each group,  gene signature was defined as top-100 genes upregulated in each group (PValue < 0.05 and logFC > 0.5; genes ranked by sign(logFC) × -log10(PValue)). 
+```{r dw-generate-deg-signatures, eval = TRUE}
+topn <- 100
+p_thresh <- 0.05
+logfc_thresh <- 0.5
+gene_sets <- list()
+
+dge_list <- readRDS(params$markers_file)
+use_dge <-  dge_list[[1]]
+gene_sets <- foreach(use_dge = dge_list) %do% {
+  use_dge$results |>
+    filter(logFC >= logfc_thresh & PValue < p_thresh) |> 
+    filter(gene_type == 'protein_coding') |> 
+    mutate(rank = sign(logFC) * -log10(PValue)) |>
+    arrange(desc(rank)) |> 
+    head(topn) |>
+    pull(gene_name)
+}
+names(gene_sets) <- paste0('module_',names(dge_list))
+```
+
+
+Add genes of interest
+```{r dw-individual-genes, eval = TRUE}
+gene_list <- gene_sets$module_1 %>% unique
+```
+
+Define list of projects
+<!-- https://gdc.cancer.gov/resources-tcga-users/tcga-code-tables/tcga-study-abbreviations -->
+```{r dw-define-projects}
+project_id <- c('TCGA-COAD', 'TCGA-READ')
+```
+
+
+Generate signature score per patient
+```{r dw-generate-signature-score, eval = TRUE}
+i <- project_id[1]
+gsva_res <- foreach(i = project_id) %do% {
+  cat("###", i, "\n")
+  se <- readRDS(file.path(params$data_dir, paste0(i, '.rds')))
+  cat(nrow(se), "genes and", ncol(se), "samples\n")
+  # Calculate CPM
+  cpm_mat <- scuttle::calculateCPM(se, assay.type = "normcounts")
+  logcpm_mat <- log2(cpm_mat + 1)
+ 
+  if(exists("gene_sets") && length(gene_sets) > 0) {
+    # Generate GSVA scores
+    gsva_params <- gsvaParam(logcpm_mat,
+                             gene_sets,
+                             kcdf="Gaussian",
+                             maxDiff = TRUE)
+  
+    gsva_res_i <- gsva(gsva_params)
+  } else {
+    gsva_res_i <- data.frame()
+  }
+  
+  # Add indiviual genes
+  if(exists("gene_list") && length(gene_list) > 0) {
+      gene_exp <- assay(se, 'logcounts')[rowData(se)$gene_name %in% gene_list,]
+      
+      # Remove genes with low expression
+      gene_prop <- apply(gene_exp, 1, function(x) sum(x>0)/length(x))
+      gene_exp <- gene_exp[gene_prop > 0.1,]
+      gsva_res_i <- rbind(gsva_res_i, gene_exp)
+    }
+  # saveRDS(gsva_res_i, file = file.path(params$output_dir, paste0(i,'_gsva.rds')))
+  rm(se)
+  rm(logcpm_mat)
+  rm(cpm_mat)
+  
+  
+  
+  gsva_res_i |> t() |> data.frame(check.names = FALSE)
+}
+names(gsva_res) <- project_id
+
+saveRDS(gsva_res, file = file.path(params$output_dir, 'gsva_res.rds'))
+```
+
+Load GSVA results
+```{r load-gsva-res}
+gsva_res <- readRDS(file.path(params$output_dir, 'gsva_res.rds'))
+
+# use_data <- foreach(i = project_id) %do% {
+#   # Extract sample annotation and add gene expression and signature score
+#   se <- readRDS(file.path(params$data_dir, paste0(i, '.rds')))
+#   sample_annot <- colData(se) |> data.frame |> 
+#     bind_cols(gsva_res[[i]]) 
+#   rm(se)
+#   sample_annot
+# }
+# names(use_data) <- project_id
+```
+
+
+## Run survival analysis
+```{r conf-survival-analysis}
+selected_modules <- colnames(gsva_res[[1]])
+```
+
+
+Load raw data. We set up the follow-up limit and configure survival variable. Remove studies with less than `r params$min_event_n` events and `r params$min_surv_n` patients with survival data
+```{r load-data, eval = TRUE}
+i <- project_id[1]
+data_se <- foreach(i = project_id) %do% {
+  se <- readRDS(file.path(params$data_dir, paste0(i, '.rds')))
+  
+  # Remove duplicated samples: https://ucsc-xena.gitbook.io/project/how-do-i/how-do-i-remove-duplicate-samples-from-a-km-plot
+  sample_annot <- colData(se) |> data.frame() |> 
+    filter(sample_type == 'Primary Tumor')
+  
+  # Filter genes and samples
+  res <- se[, rownames(sample_annot)]
+  
+  # Set survival variables and follow up limit
+  sample_annot <- colData(res) |> data.frame()
+  sample_annot$status <- sample_annot[[params$event_var]]
+  sample_annot$time <- sample_annot[[params$time_var]]/365.25
+    
+  sample_annot <- sample_annot |> 
+    mutate(
+      status = ifelse(time >= params$max_time_years, 0, status),
+      time = ifelse(time >= params$max_time_years, params$max_time_years, time)
+    )
+  
+  # Add modules scores
+  sample_annot %<>% 
+    bind_cols(gsva_res[[i]][rownames(sample_annot),])
+  
+  # Add back colData
+  colData(res) <- DataFrame(sample_annot)
+    
+  # Number of events
+  n_surv_data <- sum(!is.na(res$status))
+  n_events <- sum(res$status, na.rm = TRUE)
+
+  if(ncol(res) > 0 & n_events >= params$min_event_n & n_surv_data >= params$min_surv_n) {
+    res
+  } else {
+    NULL
+  }
+}
+names(data_se) <- project_id
+
+# Remove NULL elements
+data_se <- compact(data_se)
+```
+
+Run survival analysis dichotonomous
+```{r run-survival-quantile-analysis, eval = TRUE}
+i <- project_id[1]
+surv_q3 <- foreach(i = names(data_se), .combine = rbind) %do% {
+  se <- data_se[[i]]
+  
+  # Add gene-expression data
+  g <- selected_modules[1]
+  foreach(g = selected_modules, .combine = rbind) %do% {
+    
+    # Generate clinical sample data with survival information
+    sample_annot <- colData(se) |> data.frame()
+    sample_annot$ml_score <- sample_annot[[g]]
+    use_quantiles <- quantile(sample_annot[[g]], probs = c(0.33, 0.66), na.rm = FALSE)
+
+    sample_annot <- sample_annot |>  
+      mutate(
+        gene_q = ifelse(ml_score >= use_quantiles[2], "Q3", NA),
+        gene_q = ifelse(ml_score <= use_quantiles[1], "Q1", gene_q)
+      ) |> 
+      filter(!is.na(gene_q))
+    
+    # Cox-PH results
+    cox.res <- coxph(Surv(time, status) ~ gene_q, data = sample_annot) |>
+      tbl_regression(exp = TRUE)
+    
+    data.frame(
+        project_id = i,
+        module_name = g,
+        HR = cox.res$table_body$estimate[3],
+        p.value = cox.res$table_body$p.value[3],
+        std.error = cox.res$table_body$std.error[3],
+        conf.low = cox.res$table_body$conf.low[3],
+        conf.high = cox.res$table_body$conf.high[3],
+        n.low = sum(sample_annot$gene_q == "Q1"),
+        n.high = sum(sample_annot$gene_q == "Q3")
+      )
+  }
+
+}
+
+saveRDS(surv_q3, file = file.path(params$output_dir, 'surv_q3.rds'))
+```
+
+Generate survfit object for dichotonomous survival analysis
+```{r run-surfit-quantile-analysis, eval = TRUE}
+survfit_km_q3 <- foreach(i = names(data_se)) %do% {
+  se <- data_se[[i]]
+  
+  # Add gene-expression data
+  g <- selected_modules[1]
+  res_by_genes <- foreach(g = selected_modules) %do% {
+    # Extract gene expression data
+    gene_id <- rownames(se)[rowData(se)$gene_name == g]
+    gene_exp <- assay(se, 'logcounts')[gene_id,]
+    
+    # Generate clinical sample data with survival information
+    sample_annot <- colData(se) |> data.frame()
+    sample_annot$ml_score <- sample_annot[[g]]
+    use_quantiles <- quantile(sample_annot[[g]], probs = c(0.33, 0.66), na.rm = FALSE)
+
+    sample_annot <- sample_annot |> 
+      mutate(
+        gene_q = ifelse(ml_score >= use_quantiles[2], "Q3", NA),
+        gene_q = ifelse(ml_score <= use_quantiles[1], "Q1", gene_q)
+      ) |> 
+      filter(!is.na(gene_q))
+    
+
+    
+    # KM plot
+    survfit2(Surv(time, status) ~ gene_q, data = sample_annot) |> 
+      ggsurvfit() +
+      add_risktable(
+        size = geom_text_size,
+        theme = theme_risktable_default(
+          axis.text.y.size = geom_text_size*3, 
+          plot.title.size = geom_text_size*3)
+        ) +
+      labs(
+        x = "Time (years)",
+        title = i
+      ) +
+      theme_project + 
+      theme(legend.position="bottom")
+  }
+  names(res_by_genes) <- selected_modules
+  res_by_genes
+
+}
+names(survfit_km_q3) <- names(data_se)
+saveRDS(survfit_km_q3, file = file.path(params$output_dir, 'survfit_km_q3.rds'))
+```
+
+Generate survfit object for dichotonomous survival analysis, combining all the signatures into a single plot
+```{r run-surfit-quantile-analysis-combined, eval = TRUE}
+survfit_km_combined_q3 <- foreach(i = names(data_se)) %do% {
+  se <- data_se[[i]]
+  
+  sample_annot <- colData(se) |> data.frame()
+  # Add gene-expression data
+  g <- selected_modules[1]
+  
+  for(g in selected_modules){
+    gene_id <- rownames(se)[rowData(se)$gene_name == g]
+    gene_exp <- assay(se, 'logcounts')[gene_id,]
+    use_quantiles <- quantile(sample_annot[[g]], probs = c(0.33, 0.66), na.rm = FALSE)
+    
+    q_var <- paste0(g, "_q")
+    sample_annot[,q_var] <- ifelse(sample_annot[[g]]  >= use_quantiles[2], "Q3", NA)
+    sample_annot[,q_var] <- ifelse(sample_annot[[g]]  <= use_quantiles[1], "Q1", sample_annot[,q_var])
+  }
+  
+  q_vars <- paste0(selected_modules, "_q")
+  
+  df_long <- sample_annot |>
+    pivot_longer(
+      cols = all_of(q_vars),
+      names_to = "predictor",
+      values_to = "group"
+    ) |> 
+    mutate(
+      group = factor(group, levels = c("Q1", "Q3")),
+      predictor = gsub("_q", "", predictor)
+    ) |> 
+    filter(!is.na(group))
+  
+  # Fit KM curve : Median is the point at which the survival curve reaches 0.5, so it can be NA for some groups if point 0.5 is not reached
+  fit <- survfit(Surv(time, status) ~ predictor + group, data = df_long)
+  
+  return(
+    list(
+      fit = fit,
+      data = df_long
+    )
+  )
+}
+names(survfit_km_combined_q3) <- names(data_se)
+saveRDS(survfit_km_combined_q3, file = file.path(params$output_dir, 'survfit_km_combined_q3.rds'))
+```
+
+
+Load survival data
+```{r load-survival-data}
+surv_q3 <- readRDS(file.path(params$output_dir, 'surv_q3.rds'))
+survfit_km_q3 <- readRDS(file.path(params$output_dir, 'survfit_km_q3.rds'))
+survfit_km_combined_q3 <- readRDS(file.path(params$output_dir, 'survfit_km_combined_q3.rds'))
+```
+
+Adapt survival data to be used with the template.
+```{r adapt-survival-data}
+# If there's a single project in project ID
+if(length(project_id) == 1) {
+  
+  surv_q3 <- surv_q3 |> 
+    dplyr::select(-project_id) |> 
+    dplyr::rename(project_id = module_name)
+
+}
+```
+
+
+Run metanalysis for quantitative survival analysis
+<!-- https://bookdown.org/MathiasHarrer/Doing_Meta_Analysis_in_R/ -->
+```{r run-survival-quant-meta-analysis-multiple_modules}
+if(length(project_id) > 1 ){
+  meta_surv_q3 <- foreach(g = selected_modules) %do% {
+    use_surv <- surv_q3 %>% filter(module_name == g)
+    metagen(
+      HR = log(use_surv$HR), 
+      lower = log(use_surv$conf.low), 
+      upper = log(use_surv$conf.high),
+      sm = "HR", common=F, random=T,
+      studlab = use_surv$project_id,
+      method.tau = "DL", ## method to calculate Tau
+      method.random.ci = "classic" ## method to calculate estimator's CI
+    )
+  }
+  names(meta_surv_q3) <- selected_modules
+  meta_surv_q3_summary <- foreach(g = selected_modules, .combine = rbind) %do% {
+    x <- summary(meta_surv_q3[[g]])
+    data.frame(
+      project_id = 'Summary',
+      module_name = g,
+      HR = exp(x$random$TE),
+      p.value = x$random$p,
+      std.error = x$random$seTE,
+      conf.low = exp(x$random$lower),
+      conf.high = exp(x$random$upper)#,
+      # w.random = round(100*x$w.random / sum(x$w.random), 1)
+    )
+  }
+  meta_surv_q3_weight <- foreach(g = selected_modules, .combine = rbind) %do% {
+    x <- summary(meta_surv_q3[[g]])
+    data.frame(
+      project_id = x$studlab,
+      module_name = g,
+      w.random = round(100*x$w.random / sum(x$w.random), 1)
+    )
+  }
+}
+```
+
+```{r run-survival-quant-meta-analysis-unique_module}
+if(length(project_id) == 1 ){
+  ## Survival with Q3 expression
+  meta_surv_q3 <-  metagen(
+    HR = log(surv_q3$HR), 
+    lower = log(surv_q3$conf.low), 
+    upper = log(surv_q3$conf.high),
+    sm = "HR", common=F, random=T,
+    studlab = surv_q3$project_id,
+    method.tau = "DL", ## method to calculate Tau
+    method.random.ci = "classic" ## method to calculate estimator's CI
+  )
+  
+  x <- summary(meta_surv_q3)
+  meta_surv_q3_summary <- x$data |> 
+    mutate(
+      project_id = 'Summary',
+      gene_name = .studlab,
+      HR = exp(x$random$TE),
+      p.value = x$random$p,
+      std.error = x$random$seTE,
+      conf.low = exp(x$random$lower),
+      conf.high = exp(x$random$upper)
+    ) |> 
+    dplyr::select(
+      project_id, gene_name, HR, p.value, std.error, conf.low, conf.high
+    )
+  
+  meta_surv_q3_weight <- data.frame(
+    project_id = x$studlab,
+    gene_name = 'Module-Up',
+    w.random = round(100*x$w.random / sum(x$w.random), 1)
+  )
+}
+```
+
+
+## Module scores
+
+### Genes included per module
+```{r m-gene-list}
+use_data <- foreach(i = names(gene_sets), .combine = rbind) %do% {
+  data.frame(module = i, gene = gene_sets[[i]])
+}
+use_data |> datatable( 
+          rownames = FALSE, 
+          filter = 'top', 
+          caption = 'Individual genes included in the analysis from clusters',
+          extensions = 'Buttons', 
+          options = list(
+            dom = 'Blfrtip',
+            buttons = c('csv', 'excel')
+          ))
+
+```
+
+## Quantile 33 versus 66
+
+Cox proportional-hazards model to assess the association between gene expression and overall survival (OS). Expression data was trichotomized into three quantiles (Q1, Q2, Q3) based on the 33rd and 66th percentiles.
+
+```{r coxph-q3-report}
+chunk_prefix <-'q3'
+use_cox_data <- surv_q3
+use_meta <- meta_surv_q3
+use_survfit_km <- survfit_km_q3
+
+top_10_genes <- use_cox_data %>% 
+  filter(!grepl('^module_', module_name)) %>% 
+  arrange(p.value) %>% 
+  head(10) %>% 
+  pull(module_name)
+
+use_modules <- c(
+  grep('^module_', use_cox_data$module_name, value = TRUE) %>% unique(),
+  top_10_genes
+  )
+```
+
+### Statistical table
+```{r q3-coxph-stats}
+use_cox_data %>% 
+  datatable( 
+          rownames = FALSE, 
+          filter = 'top', 
+          caption = 'Cox P-H results',
+          extensions = 'Buttons', 
+          options = list(
+            dom = 'Blfrtip',
+            buttons = c('csv', 'excel')
+          )) %>% 
+  formatRound(columns = c('HR', 'std.error', 'conf.low', 'conf.high'), digits = 2) %>%
+  formatSignif(columns = c('p.value'), digits = 3)
+```
+
+
+### Forest plot
+
+Forest plot showing HR and 95%CI for each study created by ggplot. The size of the circle point is determined by the weight of the effect size in the meta-analysis. The diamond shape at the bottom of the plot represents the average effect calculated using meta-analysis.
+<!-- TODO: Add subchunkify adjusting plot size to number of projects -->
+```{r q3-coxph-ggplot-forestplot, fig.width = 2, fig.asp = 0.6}
+for(g in use_modules){
+  cat("####", g, "\n\n")
+  
+  chunk_data <- use_cox_data %>%
+    filter(module_name == g) |> 
+    mutate(project_id = gsub("TCGA-", "", project_id)) %>% 
+    arrange(HR)
+  
+  project_ord <- chunk_data %>% 
+    pull(project_id)
+  
+  use_meta_sum <- summary(use_meta[[g]])
+  
+  meta_weight <- data.frame(
+    project_id = gsub("TCGA-", "", use_meta_sum$studlab),
+    w.fixed = use_meta_sum$w.fixed,
+    w.pct = 100* use_meta_sum$w.fixed / sum(use_meta_sum$w.fixed)
+  )
+  
+  chunk_data %<>% left_join(meta_weight)
+  
+  cox_meta <- data.frame(
+    project_id = 'Total',
+    gene_name = g,
+    HR = exp(use_meta_sum$random$TE),
+    p.value = use_meta_sum$random$p,
+    std.error = use_meta_sum$random$seTE,
+    conf.low = exp(use_meta_sum$random$lower),
+    conf.high = exp(use_meta_sum$random$upper),
+    w.fixed = NA,
+    w.pct = 2*max(chunk_data$w.pct)
+  )
+  
+  cox_empty <- data.frame(
+    project_id = '',
+    gene_name = g,
+    HR = NA,
+    p.value = 1,
+    std.error = 0,
+    conf.low = 1,
+    conf.high = 1,
+    w.fixed = NA,
+    w.pct = 0
+  )
+  
+  chunk_data <- chunk_data |> 
+    bind_rows(cox_meta) %>%
+    bind_rows(cox_empty) %>%
+    mutate(
+      project_id = factor(project_id, levels= c('Total', '', project_ord)),
+      project_type = ifelse(project_id == 'Total', 'Total', 'Project'),
+      FDR = p.adjust(p.value, method = 'BH'),
+      logP = -log10(p.value),
+      logP = ifelse(logP > 10, 10 , logP),
+      logFDR = -log10(FDR),
+      logFDR = ifelse(logFDR > 10, 10 , logFDR)
+    )
+  
+  plot_res <- chunk_data %>%
+    ggplot(aes(HR, project_id,
+               size = w.pct,
+               shape = project_type)
+    ) +
+    geom_point() +
+    geom_linerange(aes(xmin=conf.low, xmax=conf.high), 
+                   linewidth = 1/2,
+                   show.legend = FALSE) +
+    geom_vline(xintercept = 1, linetype = 'dotted') +
+    scale_shape_manual(values = c(Project = 16, Total = 18)) +
+    scale_size_continuous(range = c(1, 3)
+                          # breaks = c(0.1, 0.5, 1, 2, 5, 10),
+    ) +
+    scale_x_continuous(trans = 'log2',
+                       breaks = c(0.1, 0.5, 1, 2, 5, 10),
+                       labels = as.character(c(0.1, 0.5, 1, 2, 5, 10))) +
+    theme(
+      axis.line.y = element_blank(),
+      axis.ticks.y = element_blank()
+    ) +
+    labs(
+      x = 'HR',
+      y = '',
+      # size = expression(paste("-lo", g[10],"(P value)")),
+      size = "Weight %",
+    ) +
+    guides(
+      shape = 'none'
+    )
+  print(plot_res)
+  cat("\n\n")
+}
+```
+
+### Kaplan-Meier curves
+```{r coxph-q3-km}
+for(i in 'TCGA-COAD'){
+  cat("####", i, "\n\n")
+  for(g in top_10_genes){
+    cat("#####", g, "\n\n")
+    print(use_survfit_km[[i]][[g]])
+    cat("\n\n")
+  }
+}
+```

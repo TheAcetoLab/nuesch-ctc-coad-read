@@ -228,6 +228,73 @@ ann_colors <- compact(ann_colors)
 ```
 
 
+## Quality control metrics
+```{r qc-metrics-table}
+
+star_metadata <- metadata(se)$star %>% 
+  filter(grepl('STARpass1', Sample)) %>% 
+  # dplyr::select(Sample, contains('percent')) %>% 
+  mutate(Sample = gsub('__STARpass1', '', Sample)) %>% 
+  mutate(Sample = gsub(".*-", "", Sample)) %>%
+  filter(Sample %in% colnames(se)) %>% 
+  dplyr::rename(sample_alias = Sample) %>% 
+  # Rename all columns adding STAR at the beginning
+  dplyr::rename_with(~ paste0('STAR: ', .), -sample_alias) %>% 
+  mutate( `STAR: Mapping rate (%)` = 100* (`STAR: uniquely_mapped` + `STAR: multimapped`) / `STAR: total_reads`)
+  
+
+
+use_stats <- metadata(se)$featureCounts
+sum_cols <- setdiff(colnames(use_stats), 'Sample')
+use_stats$total <- rowSums(use_stats[,sum_cols], na.rm = TRUE)
+featureCounts_data <- use_stats %>% 
+  mutate(across(sum_cols, ~ .x/total * 100)) %>%
+  dplyr::select(-total) %>% 
+  mutate(Sample = gsub(".*-|.disambiguated.*", "", Sample)) %>%
+  filter(Sample %in% colnames(se)) %>% 
+  dplyr::rename(sample_alias = Sample) %>% 
+  # Rename all columns adding FeatureCounts at the beginning
+  dplyr::rename_with(~ paste0('FeatureCounts: ', .), -sample_alias)
+
+add_stats <- full_join(star_metadata, featureCounts_data, by = c('sample_alias' = 'sample_alias')) %>% 
+  dplyr::select(
+    sample_alias,
+    `STAR: Mapping rate (%)`,
+    `FeatureCounts: Assigned`
+  ) %>% 
+  dplyr::rename(
+    `FeatureCounts: Assigned(%)` = `FeatureCounts: Assigned`
+  )
+
+qc_table <- colData(se) %>% 
+  data.frame %>% 
+  dplyr::select(sample_alias, 
+         donor, 
+         sum,
+         detected, 
+         subsets_Mito_percent) %>% 
+  left_join(add_stats, by = c('sample_alias' = 'sample_alias')) %>% 
+  dplyr::rename(
+    `Total counts` = sum,
+    `Detected genes` = detected,
+    `Mitochondrial %` = subsets_Mito_percent
+  )
+
+qc_table %>% 
+  datatable(
+    rownames = FALSE,
+    extensions = c('Buttons', 'Scroller'),
+    options = list(
+      dom = 'Bfrtip',
+      buttons = c('copy', 'csv', 'excel', 'pdf', 'print'),
+      scrollX = TRUE,
+      scrollY = 400,
+      scroller = TRUE
+    )
+  )
+```
+
+
 
 ## Descriptive tables
 

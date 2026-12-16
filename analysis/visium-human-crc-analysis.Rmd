@@ -1,0 +1,1073 @@
+---
+title: Visium HD human CRC samples from Illumina NG paper
+author: Francesc Castro-Giner
+date: '`r format(Sys.Date(), "%B %d, %Y")`'
+output: workflowr::wflow_html
+editor_options:
+  chunk_output_type: console
+params:
+  data_dir: ./data/resources/visium-human-crc
+  donor: NULL
+  output_dir: ./output/rnaseq-spatial/visium-human-crc
+  msigdb_dir: ./data/resources/MSigDB
+  msigdb_vs: v2026.1.Hs
+---
+
+## Load libraries, additional functions and data
+
+Setup environment
+```{r setup, include=TRUE, warning=FALSE, message=FALSE}
+knitr::opts_chunk$set(results='asis', echo=TRUE, message=FALSE, warning=FALSE, error=FALSE, fig.align = 'center', fig.width = 3.5, fig.asp = 0.618, dpi = 600, dev = c("png", "pdf"), engine.opts = list(bash = "-l"))
+
+options(stringsAsFactors = FALSE)
+
+use_seed <- 1100101
+
+set.seed(use_seed)
+
+dir.create(params$output_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+Load packages
+```{r load-libraries}
+library(tidyverse)
+library(knitr)
+library(foreach)
+library(Seurat)
+library(ComplexHeatmap)
+library(ggpubr)
+library(scattermore)
+# library(SummarizedExperiment)
+# library(survival)
+# library(gtsummary)
+# library(ggsurvfit)
+# library(survminer)
+# library(meta)
+# library(magrittr)
+# library(GSVA)
+# library(kableExtra)
+# library(DT)
+# library(GSEABase)
+```
+
+Load ggplot theme
+```{r ggplot-theme, include=TRUE}
+source("./configuration/rmarkdown/ggplot_theme.R")
+```
+Set color palettes
+```{r, echo = FALSE}
+source("./configuration/rmarkdown/color_palettes.R")
+```
+
+Load Auxiliary functions
+```{r load-aux-functions, eval =FALSE} 
+# load aux functions
+st_dir <- './data/resources/visium-human-crc'
+repo_dir <- file.path(st_dir,'HumanColonCancer_VisiumHD')
+source(file.path(repo_dir, "Methods/AuxFunctions.R"))
+```
+
+Load MSigDB gene sets
+```{r load-msigdb}
+gmt_files_symbols <- list(
+  msigdb.h = paste0(params$msigdb_dir, '/', params$msigdb_vs, '/h.all.', params$msigdb_vs, '.symbols.gmt'),
+  msigdb.c2.cp = paste0(params$msigdb_dir, '/', params$msigdb_vs, '/c2.cp.', params$msigdb_vs, '.symbols.gmt'),
+  msigdb.c5.go.bp = paste0(params$msigdb_dir, '/', params$msigdb_vs, '/c5.go.bp.', params$msigdb_vs, '.symbols.gmt')
+)
+```
+
+Clean files generated in previous runs
+```{r clean-files}
+rmd_file <- current_input()
+if(!is.null(rmd_file)) {
+  figures_dir <- file.path('./docs/figure',rmd_file)
+  if(dir.exists(figures_dir)) {
+    unlink(file.path(figures_dir, "*"))
+  }
+}
+```
+
+## Description
+
+Processing and analysing Visium HD data from illumina:
+
+- https://www.nature.com/articles/s41588-025-02193-3
+
+- https://www.10xgenomics.com/platforms/visium/product-family/dataset-human-crc
+
+## Data wrangling
+Process raw data using the script Figure_3.R from the paper (adjusting paths)
+```{r dw-visium-to-Seurat-conf}
+st_dir <- './data/resources/visium-human-crc'
+repo_dir <- file.path(st_dir,'HumanColonCancer_VisiumHD')
+# load aux functions
+source(file.path(repo_dir, "Methods/AuxFunctions.R"))
+```
+
+
+```{r dw-visium-to-Seurat, eval = FALSE}
+#### Visium HD Manuscript
+## Figure 3
+
+# load packages
+library(Seurat)
+library(scattermore)
+library(tidyverse)
+library(data.table)
+library(wesanderson)
+library(patchwork)
+library(RColorBrewer)
+library(furrr)
+library(paletteer)
+library(arrow)
+library(pheatmap)
+library(RColorBrewer)
+library(distances)
+library(BPCells)
+
+options(future.globals.maxSize = 1000 * 1024^2)
+
+
+
+
+SampleInfo<- data.frame(Sample=c("P1CRC","P2CRC","P5CRC"),
+                       H5=c(file.path(st_dir, "Visium_HD_Human_Colon_Cancer_P1/binned_outputs/square_008um/filtered_feature_bc_matrix.h5"),
+                            file.path(st_dir, "Visium_HD_Human_Colon_Cancer_P2/binned_outputs/square_008um/filtered_feature_bc_matrix.h5"),
+                            file.path(st_dir, "Visium_HD_Human_Colon_Cancer_P5/binned_outputs/square_008um/filtered_feature_bc_matrix.h5")
+                            ),
+                       Deconv=c(file.path(repo_dir, "MetaData/DeconvolutionResults_P1CRC.csv.gz"),
+                                file.path(repo_dir, "MetaData/DeconvolutionResults_P2CRC.csv.gz"),
+                                file.path(repo_dir, "MetaData/DeconvolutionResults_P5CRC.csv.gz"))
+                       )
+
+
+MetaData<-vector("list",length = nrow(SampleInfo))
+Matrices<-vector("list",length = nrow(SampleInfo))
+
+for(jj in 1:nrow(SampleInfo)) {
+  
+  MatData <- open_matrix_10x_hdf5(path = SampleInfo$H5[jj])
+  PathX <- file.path(params$output_dir, paste0(SampleInfo$Sample[jj],"_matrix"))
+  write_matrix_dir(mat = MatData, dir = PathX, overwrite = TRUE)
+  
+  mat <- open_matrix_dir(dir = PathX)
+  colnames(mat)<-paste0(colnames(mat),"_",SampleInfo$Sample[jj])
+  Genes<-read.delim(file=file.path(st_dir, "Visium_HD_Human_Colon_Cancer_P1/binned_outputs/square_008um/filtered_feature_bc_matrix/features.tsv.gz"),sep="\t",header = F)
+  rownames(mat)<-make.unique(Genes$V2[match(rownames(mat),Genes$V1)])
+  
+  Matrices[[jj]] <- mat
+  
+}
+
+names(Matrices)<-c("P1CRC","P2CRC","P5CRC")
+
+merged.object <- CreateSeuratObject(counts = Matrices, meta.data = MetaData)
+merged.object <- JoinLayers(merged.object)
+saveRDS(merged.object,file=file.path(params$output_dir,"seurat_merged.rds"))
+# merged.object <- readRDS(file.path(params$output_dir,"seurat_merged.rds"))
+AllDeconvolution<-vector("list",length=nrow(SampleInfo))
+for(jj in 1:nrow(SampleInfo))
+{
+  DecTmp<-read.delim(SampleInfo$Deconv[jj],sep=",") %>% na.omit()
+  DecTmp$barcode<-paste0(DecTmp$barcode,"_",SampleInfo$Sample[jj])
+  
+  AllDeconvolution[[jj]]<-DecTmp
+  
+}
+
+AllDeconvolution <- Reduce(rbind, AllDeconvolution)
+
+merged.object$DeconvolutionClass<-AllDeconvolution$DeconvolutionClass[match(colnames(merged.object),AllDeconvolution$barcode)]
+merged.object$DeconvolutionLabel1<-AllDeconvolution$DeconvolutionLabel1[match(colnames(merged.object),AllDeconvolution$barcode)]
+merged.object$DeconvolutionLabel2<-AllDeconvolution$DeconvolutionLabel2[match(colnames(merged.object),AllDeconvolution$barcode)]
+
+# Sketch Full Seurat Object
+merged.object <- NormalizeData(merged.object)
+merged.object <- FindVariableFeatures(merged.object)
+merged.object <- SketchData(object = merged.object,ncells = 240000,method = "LeverageScore",sketched.assay = "sketch")
+
+
+# Analysis on the Sketch subset
+DefaultAssay(merged.object) <- "sketch"
+
+merged.object <- FindVariableFeatures(merged.object)
+merged.object <- ScaleData(merged.object)
+merged.object <- RunPCA(merged.object)
+merged.object <- FindNeighbors(merged.object, dims = 1:20)
+merged.object <- FindClusters(merged.object, resolution = 0.8)
+merged.object <- RunUMAP(merged.object, dims = 1:20,return.model = T)
+
+IdentsLvl1<-c("Tumor","Intestinal Epithelial","Endothelial","Smooth Muscle","Tumor","Tumor","T cells",
+              "Fibroblast","B cells","Myeloid","Fibroblast","Tumor","Unknown","Intestinal Epithelial","Fibroblast",
+              "Unknown","Myeloid","B cells","Tumor","Tumor","Neuronal","Tumor","Unknown")
+
+merged.object$Level1<-IdentsLvl1[as.numeric(as.vector(merged.object$seurat_clusters))+1]
+merged.object$Level1<-factor(merged.object$Level1,levels=sort(unique(merged.object$Level1)))
+
+merged.object<-SetIdent(merged.object,value = "Level1")
+
+Mks<-FindAllMarkers(merged.object,logfc.threshold = 0.2,min.diff.pct = 0.2,only.pos = T)
+Mks<-Mks[Mks$p_val_adj<0.05,]
+
+# Iterative sub-clustering for level2
+MarkersSubcluster<-vector("list",length=length(IdentsLvl1))
+names(MarkersSubcluster)<-IdentsLvl1
+
+MetaDataSubClusters<-vector("list",length=length(IdentsLvl1))
+names(MetaDataSubClusters)<-IdentsLvl1
+
+
+for(ClusterID in levels(merged.object$Level1))
+{
+  message(ClusterID)
+  Subset<-subset(merged.object,idents = ClusterID)
+  Subset <- FindVariableFeatures(Subset)
+  Subset <- ScaleData(Subset)
+  Subset <- RunPCA(Subset)
+  Subset <- FindNeighbors(Subset, dims = 1:25)
+  Subset <- FindClusters(Subset, resolution = 0.1)
+  Subset$Level2 <- paste0(gsub(" ","",ClusterID),"_",Subset$seurat_clusters)
+  Subset<-SetIdent(Subset,value="Level2")
+  
+  MetaDataSubClusters[[ClusterID]]<-Subset@meta.data
+  
+  # Get Markers
+  SubMks<-FindAllMarkers(Subset,min.diff.pct = 0.1,logfc.threshold = 0.1,only.pos = T)
+  SubMks<-SubMks[SubMks$p_val_adj<0.05,]
+  
+  MarkersSubcluster[[ClusterID]]<-SubMks
+  
+}
+
+
+# Convert Markers and MD lists to data.frames
+MarkersSubcluster<-do.call(rbind,MarkersSubcluster)
+MetaDataSubClusters<-do.call(rbind,MetaDataSubClusters)
+
+MetaDataSubClusters$Barcode<-sapply(strsplit(rownames(MetaDataSubClusters),"[.]"),function(X){return(X[2])})
+
+IdentsLevel2<-c("Bcells_0","Bcells_1","Bcells_2","Bcells_3","Bcells_4",
+                "Endothelial_0","Endothelial_1","Endothelial_2","Endothelial_3",
+                "Fibroblast_0","Fibroblast_1","Fibroblast_2",
+                "IntestinalEpithelial_0","IntestinalEpithelial_1","IntestinalEpithelial_2","IntestinalEpithelial_3","IntestinalEpithelial_4","IntestinalEpithelial_5",
+                "Myeloid_0","Myeloid_1","Myeloid_2",
+                "Neuronal_0","Neuronal_1",
+                "SmoothMuscle_0","SmoothMuscle_1","SmoothMuscle_2","SmoothMuscle_3","SmoothMuscle_4",
+                "Tcells_0","Tcells_1","Tcells_2","Tcells_3",
+                "Tumor_0","Tumor_1","Tumor_2","Tumor_3",
+                "Unknown_0","Unknown_1","Unknown_2","Unknown_3","Unknown_4","Unknown_5","Unknown_6")
+
+MetaDataSubClusters$Level2<-factor(MetaDataSubClusters$Level2,levels = IdentsLevel2)
+MarkersSubcluster$cluster<-factor(MarkersSubcluster$cluster,levels = IdentsLevel2)
+
+merged.object$Level2<-MetaDataSubClusters$Level2[match(colnames(merged.object),MetaDataSubClusters$Barcode)]
+
+
+saveRDS(merged.object,file=file.path(params$output_dir,"seurat_merged_sketched_lvl2.rds"))
+# merged.object <- readRDS(file.path(params$output_dir,"seurat_merged_sketched.rds"))
+
+
+# Project to Full dataset - Level 1
+options(future.globals.maxSize = 1000 * 1024^3)
+merged.object <- Seurat:::ProjectData(
+  object = merged.object,
+  assay = "RNA",
+  full.reduction = "pca.full",
+  sketched.assay = "sketch",
+  sketched.reduction = "pca",
+  umap.model = "umap",
+  dims = 1:50,
+  refdata = list(L1 = "Level1")
+)
+
+# Project to Full dataset - Level 2
+# Solve level 2 missing values in the sketch subsetl
+{
+  sketch.cells <- Cells(merged.object[["sketch"]])
+  
+  # length(sketch.cells)
+  # 
+  # table(
+  #   Level1_missing = is.na(merged.object$Level1[sketch.cells]),
+  #   Level2_missing = is.na(merged.object$Level2[sketch.cells])
+  # )
+  # 
+  # table(
+  #   is.na(merged.object$Level2[sketch.cells]) |
+  #     trimws(as.character(merged.object$Level2[sketch.cells])) == ""
+  # )
+  
+  merged.object$Level2_original <- merged.object$Level2
+  merged.object$Level2 <- as.character(merged.object$Level2)
+  
+  level2.missing <- is.na(merged.object$Level2) |
+    trimws(merged.object$Level2) == ""
+  
+  level2.missing.sketch <- level2.missing &
+    colnames(merged.object) %in% sketch.cells
+  
+  # sum(level2.missing.sketch)
+  
+  merged.object$Level2[level2.missing.sketch] <- "Unassigned"
+}
+
+merged.object <- Seurat:::ProjectData(
+  object = merged.object,
+  assay = "RNA",
+  full.reduction = "pca.full",
+  sketched.assay = "sketch",
+  sketched.reduction = "pca",
+  umap.model = "umap",
+  dims = 1:50,
+  refdata = list(L2 = "Level2")
+)
+
+saveRDS(merged.object,file=file.path(params$output_dir,"seurat_merged_sketched_project.rds"))
+# merged.object <- readRDS(file.path(params$output_dir,"seurat_merged_sketched_project.rds"))
+```
+
+Load resulting Seurat object
+```{r dw-visium-to-Seurat-load}
+merged.object <- readRDS(file.path(params$output_dir,"seurat_merged_sketched_project.rds"))
+```
+
+Generate gene signatures from CTC cluster markers
+```{r dw-gene_sets-signature-generate}
+gene_sets <- list()
+library(GSEABase)
+library(GSVA)
+
+# Generate gene signatures from MSigDB #########################################
+
+# Concatenate GMT files into a single temporary file
+tmp_file <- file.path(params$msigdb_dir, params$msigdb_vs, "msigdb_combined.gmt")
+system(paste0("cat ", paste(gmt_files_symbols, collapse = " "), " > ", tmp_file))
+
+# Read combined GMT file
+gmt <- readGMT(tmp_file, valueType="list")
+
+# Remove temporary file
+system(paste0("rm ", tmp_file))
+
+# Select gene sets of interest
+use_gsets <- c('REACTOME_KERATINIZATION', 'REACTOME_DNA_STRAND_ELONGATION', 'REACTOME_DEVELOPMENTAL_CELL_LINEAGES', 'REACTOME_CHEMOKINE_RECEPTORS_BIND_CHEMOKINES', 'REACTOME_INTERFERON_SIGNALING', 'REACTOME_EUKARYOTIC_TRANSLATION_ELONGATION', 'REACTOME_CYTOSOLIC_TRNA_AMINOACYLATION', 'REACTOME_SLC_MEDIATED_TRANSPORT_OF_AMINO_ACIDS')
+
+gmt <- gmt[use_gsets]
+gene_sets <- c(gene_sets, gmt[use_gsets])
+
+
+# Generate gene signatures from CTCs #########################################
+# Generate signatures based on CTC cluster markers. Here we use the results from differential expression between clusters identified by hierarchical clustering. WFor each group,  gene signature was defined as top-100 genes upregulated in each group (PValue < 0.05 and logFC > 0.5; genes ranked by sign(logFC) × -log10(PValue)). 
+topn <- 100
+p_thresh <- 0.05
+logfc_thresh <- 0.5
+
+markers_files <- c('./output/rnaseq/HT29_Li.M2/exploratory/dge-cluster_rmpc1.rds','./output/rnaseq/patient/exploratory/dge-cluster.rds')
+
+names(markers_files) <- markers_files %>% strsplit(., "/") %>% 
+  map(., 4) %>% unlist %>% make.names
+markers_file <- markers_files[1]
+for(mf in names(markers_files)) {
+  markers_file <- markers_files[mf]
+  dge_list <- readRDS(markers_file)
+  use_dge <-  dge_list[[1]]
+  res <- foreach(use_dge = dge_list) %do% {
+    use_dge$results |>
+      filter(logFC >= logfc_thresh & PValue < p_thresh) |> 
+      filter(gene_type == 'protein_coding') |> 
+      mutate(rank = sign(logfc_thresh) * -log10(PValue)) |>
+      arrange(desc(rank)) |> 
+      head(topn) |>
+      pull(gene_name)
+  }
+  names(res) <- paste0(mf, "_", 'module_',names(dge_list))
+  gene_sets <- c(gene_sets, res)
+}
+
+
+# Intersection with merged.object genes
+gene_sets <- lapply(gene_sets, function(x) {
+  intersect(x, rownames(merged.object))
+})
+
+# Write to GMT file
+gsc <- GeneSetCollection(
+  lapply(
+    names(gene_sets),
+    function(x) {
+      GeneSet(
+        geneIds = gene_sets[[x]],
+        setName = x
+      )
+    }
+  )
+)
+
+GSEABase::toGmt(gsc, con = file.path(params$output_dir, "gene_sets.gmt")) 
+```
+
+
+FindMarkers for tumors levels
+```{r dw-visium-findmarkers, eval=FALSE}
+
+# # Using Lvl2
+# DefaultAssay(merged.object) <- "RNA"
+# 
+# tumor.obj <- subset(
+#   merged.object,
+#   subset = merged.object$L2 %in% c("Tumor-0","Tumor-1","Tumor-2","Tumor-3")
+# )
+# 
+# Idents(tumor.obj) <- "L2"
+# 
+# tumor.markers <- FindAllMarkers(
+#   tumor.obj,
+#   only.pos = TRUE,
+#   min.pct = 0.1,
+#   logfc.threshold = 0
+# )
+# 
+# saveRDS(tumor.markers,file=file.path(params$output_dir,"tumor-L2-findMarkers.rds"))
+
+# Using Lvl2 sketch cells
+
+sketch.cells <- Cells(merged.object[["sketch"]])
+
+tumor.sketch <- subset(
+  merged.object,
+  cells = intersect(
+    sketch.cells,
+    colnames(merged.object)[merged.object$L2 %in%
+      c("Tumor-0","Tumor-1","Tumor-2","Tumor-3")]
+  )
+)
+
+Idents(tumor.sketch) <- "L2"
+
+tumor.sketch.markers <- FindAllMarkers(
+  tumor.sketch,
+  only.pos = TRUE,
+  logfc.threshold = 0
+)
+
+saveRDS(tumor.sketch.markers,file=file.path(params$output_dir,"tumor-L2-sketch-findMarkers.rds"))
+
+
+# # Using DeconvolutionLabel1
+# DefaultAssay(merged.object) <- "RNA"
+# tumor.deconv.cells <- grep('Tumor', merged.object$DeconvolutionLabel1, value = TRUE) %>% 
+#   names
+# singlet.deconv.cells <- colnames(merged.object)[!is.na(merged.object$DeconvolutionClass) & merged.object$DeconvolutionClass == 'singlet']
+# 
+# tumor.obj <- subset(
+#   merged.object,
+#   cells = intersect(tumor.deconv.cells, singlet.deconv.cells)
+# )
+# 
+# Idents(tumor.obj) <- "DeconvolutionLabel1"
+# 
+# tumor.markers <- FindAllMarkers(
+#   tumor.obj,
+#   only.pos = TRUE,
+#   min.pct = 0.1,
+#   logfc.threshold = 0
+# )
+# 
+# saveRDS(tumor.markers,file=file.path(params$output_dir,"tumor-DeconvolutionLabel1-findMarkers.rds"))
+
+# Using DeconvolutionLabel1 sketch cells
+
+sketch.cells <- Cells(merged.object[["sketch"]])
+tumor.deconv.cells <- intersect(tumor.deconv.cells, singlet.deconv.cells)
+
+tumor.sketch <- subset(
+  merged.object,
+  cells = intersect(
+    sketch.cells,
+    tumor.deconv.cells
+  )
+)
+
+Idents(tumor.sketch) <- "DeconvolutionLabel1"
+
+tumor.sketch.markers <- FindAllMarkers(
+  tumor.sketch,
+  only.pos = TRUE,
+  logfc.threshold = 0
+)
+
+saveRDS(tumor.sketch.markers,file=file.path(params$output_dir,"tumor-DeconvolutionLabel1-sketch-findMarkers.rds"))
+
+# tumor.markers <- tumor.markers[
+#   tumor.markers$p_val_adj < 0.05,
+# ]
+# 
+# head(tumor.markers)
+```
+
+Perform functional enrichment for specific comparisons
+
+```{r dw-visium-findmarkers-gse_omnibus, eval = FALSE}
+library(org.Hs.eg.db)
+source('./code/R-functions/gse_omnibus.r')
+# 
+# # Run functional enrichment for full dataset
+# res_markers <- readRDS(file.path(params$output_dir,"tumor-L2-findMarkers.rds"))
+# res_markers_list <- split(res_markers, res_markers$cluster)
+# dge <-  res_markers_list[[1]]
+# gse_list <- foreach(dge = res_markers_list) %do%{
+#   gse_res <- gse_omnibus(
+#     feature_names = dge$gene,
+#     p = dge$p_val_adj,
+#     fc = dge$avg_log2FC,
+#     fc_thrs = 0,
+#     gmt_files = c(`signatures` = file.path(params$output_dir, "gene_sets.gmt"),gmt_files_symbols),
+# 
+#     run_enricher = TRUE,
+#     run_enrichGO = FALSE,
+#     run_enrichReactome = FALSE,
+# 
+#     run_GSEA = TRUE,
+#     run_gseGO = FALSE,
+#     run_gseReactome = FALSE,
+#     
+#     go_ontologies = c('BP', 'MF'),
+#     go_simplify_p = 0.05,
+#     go_simplify_cutoff = 0.7,
+#     
+#     args_enricher = list(qvalueCutoff = 1, 
+#                          minGSSize = 10, 
+#                          maxGSSize = 250, 
+#                          pvalueCutoff = 1),
+#     
+#     args_gse = list(minGSSize = 10, 
+#                     maxGSSize = 250, 
+#                     pvalueCutoff = 1, 
+#                     BPPARAM = BiocParallel::MulticoreParam(1)
+#     )
+#   )
+#   
+#   return(gse_res)
+#   
+# }
+# names(gse_list) <- names(res_markers_list)
+# 
+# saveRDS(gse_list, file.path(file.path(params$output_dir,"tumor-L2-findMarkers-gse_omnibus.rds")))
+#         
+
+# Run functional enrichment for sketch dataset
+res_markers <- readRDS(file.path(params$output_dir,"tumor-L2-sketch-findMarkers.rds"))
+res_markers_list <- split(res_markers, res_markers$cluster)
+dge <-  res_markers_list[[1]]
+gse_list <- foreach(dge = res_markers_list) %do%{
+  gse_res <- gse_omnibus(
+    feature_names = dge$gene,
+    p = dge$p_val_adj,
+    fc = dge$avg_log2FC,
+    fc_thrs = 0,
+    gmt_files = c(`signatures` = file.path(params$output_dir, "gene_sets.gmt"),gmt_files_symbols),
+
+    run_enricher = TRUE,
+    run_enrichGO = FALSE,
+    run_enrichReactome = FALSE,
+
+    run_GSEA = TRUE,
+    run_gseGO = FALSE,
+    run_gseReactome = FALSE,
+    
+    go_ontologies = c('BP', 'MF'),
+    go_simplify_p = 0.05,
+    go_simplify_cutoff = 0.7,
+    
+    args_enricher = list(qvalueCutoff = 1, 
+                         minGSSize = 10, 
+                         maxGSSize = 250, 
+                         pvalueCutoff = 1),
+    
+    args_gse = list(minGSSize = 10, 
+                    maxGSSize = 250, 
+                    pvalueCutoff = 1, 
+                    BPPARAM = BiocParallel::MulticoreParam(1)
+    )
+  )
+  
+  return(gse_res)
+  
+}
+names(gse_list) <- names(res_markers_list)
+
+
+saveRDS(gse_list, file.path(file.path(params$output_dir,"tumor-L2-sketch-findMarkers-gse_omnibus.rds")))
+
+# 
+# # Run functional enrichment for full dataset
+# res_markers <- readRDS(file.path(params$output_dir,"tumor-DeconvolutionLabel1-findMarkers.rds"))
+# res_markers_list <- split(res_markers, res_markers$cluster)
+# dge <-  res_markers_list[[1]]
+# gse_list <- foreach(dge = res_markers_list) %do%{
+#   gse_res <- gse_omnibus(
+#     feature_names = dge$gene,
+#     p = dge$p_val_adj,
+#     fc = dge$avg_log2FC,
+#     fc_thrs = 0,
+#     gmt_files = gmt_files_symbols,
+# 
+#     run_enricher = TRUE,
+#     run_enrichGO = FALSE,
+#     run_enrichReactome = FALSE,
+# 
+#     run_GSEA = TRUE,
+#     run_gseGO = FALSE,
+#     run_gseReactome = FALSE,
+#     
+#     go_ontologies = c('BP', 'MF'),
+#     go_simplify_p = 0.05,
+#     go_simplify_cutoff = 0.7,
+#     
+#     args_enricher = list(qvalueCutoff = 1, 
+#                          minGSSize = 10, 
+#                          maxGSSize = 250, 
+#                          pvalueCutoff = 1),
+#     
+#     args_gse = list(minGSSize = 10, 
+#                     maxGSSize = 250, 
+#                     pvalueCutoff = 1, 
+#                     BPPARAM = BiocParallel::MulticoreParam(1)
+#     )
+#   )
+#   
+#   return(gse_res)
+#   
+# }
+# names(gse_list) <- names(res_markers_list)
+# 
+# saveRDS(gse_list, file.path(file.path(params$output_dir,"tumor-DeconvolutionLabel1-findMarkers-gse_omnibus.rds")))
+#         
+
+# Run functional enrichment for sketch dataset
+res_markers <- readRDS(file.path(params$output_dir,"tumor-DeconvolutionLabel1-sketch-findMarkers.rds"))
+res_markers_list <- split(res_markers, res_markers$cluster)
+dge <-  res_markers_list[[1]]
+gse_list <- foreach(dge = res_markers_list) %do%{
+  gse_res <- gse_omnibus(
+    feature_names = dge$gene,
+    p = dge$p_val_adj,
+    fc = dge$avg_log2FC,
+    fc_thrs = 0,
+    gmt_files = c(`signatures` = file.path(params$output_dir, "gene_sets.gmt"),gmt_files_symbols),
+
+    run_enricher = TRUE,
+    run_enrichGO = FALSE,
+    run_enrichReactome = FALSE,
+
+    run_GSEA = TRUE,
+    run_gseGO = FALSE,
+    run_gseReactome = FALSE,
+    
+    go_ontologies = c('BP', 'MF'),
+    go_simplify_p = 0.05,
+    go_simplify_cutoff = 0.7,
+    
+    args_enricher = list(qvalueCutoff = 1, 
+                         minGSSize = 10, 
+                         maxGSSize = 250, 
+                         pvalueCutoff = 1),
+    
+    args_gse = list(minGSSize = 10, 
+                    maxGSSize = 250, 
+                    pvalueCutoff = 1, 
+                    BPPARAM = BiocParallel::MulticoreParam(1)
+    )
+  )
+  
+  return(gse_res)
+  
+}
+names(gse_list) <- names(res_markers_list)
+
+
+saveRDS(gse_list, file.path(file.path(params$output_dir,"tumor-DeconvolutionLabel1-sketch-findMarkers-gse_omnibus.rds")))
+```
+
+
+
+Annotate modules using UCell for level 2 and deconvolution labels 1 and 2 tumor cells
+```{r dw-gene_sets-signature-tumor-ucell, eval = FALSE}
+library(UCell)
+
+# Select tumor cells
+tumor.deconv1.cells <- grep('Tumor', merged.object$DeconvolutionLabel1, value = TRUE) %>% 
+  names
+tumor.lvl2.cells <- colnames(merged.object)[merged.object$L2 %in%
+      c("Tumor-0","Tumor-1","Tumor-2","Tumor-3")]
+tumor.cells <- c(tumor.deconv1.cells, tumor.lvl2.cells) %>% 
+  unique
+
+# UCell scoring for sketch object
+sketch.cells <- Cells(merged.object[["sketch"]])
+tumor.sketch <- subset(
+  merged.object,
+  cells = intersect(
+    sketch.cells,
+    tumor.cells
+  )
+)
+DefaultAssay(tumor.sketch) <- "RNA"
+tumor.sketch <- AddModuleScore_UCell(tumor.sketch, features = gene_sets, ncores=6)
+
+saveRDS(tumor.sketch, file=file.path(params$output_dir,"seurat_tumor_sketched_ucell.rds"))
+# tumor.sketch <- readRDS(file.path(params$output_dir,"seurat_tumor_sketched_ucell.rds"))
+
+# UCell scoring for whole object
+tumor.obj <- subset(
+  merged.object,
+  cells = tumor.cells
+)
+DefaultAssay(tumor.obj) <- "RNA"
+
+# Split cells into chunks for parallel processing and avoid memory issues
+n.chunks <- 8
+
+cell.chunks <- split(
+  colnames(tumor.obj),
+  cut(
+    seq_along(colnames(tumor.obj)),
+    breaks = n.chunks,
+    labels = FALSE
+  )
+)
+
+# Run UCell by chunk
+chunk = cell.chunks[[1]]
+ucell_res <- foreach(chunk = cell.chunks, .combine = rbind) %do% {
+  chunk.obj <- subset(tumor.obj, cells = chunk)
+  DefaultAssay(chunk.obj) <- "RNA"
+  chunk.obj <- AddModuleScore_UCell(chunk.obj, features = gene_sets, ncores=10)
+  chunk.obj[[]] %>% dplyr::select(ends_with("UCell")) %>% 
+    rownames_to_column('cell')
+}
+ucell_res <- ucell_res %>% column_to_rownames('cell')
+tumor.obj[[]] <- cbind(tumor.obj[[]], ucell_res[colnames(tumor.obj),])
+
+saveRDS(tumor.obj, file=file.path(params$output_dir,"seurat_tumor_ucell.rds"))
+# tumor.obj <- readRDS(file.path(params$output_dir,"seurat_tumor_ucell.rds"))
+```
+
+
+Load final data
+```{r dw-load-data}
+# tumor.obj <- readRDS(file.path(params$output_dir,"seurat_tumor_sketched_ucell.rds"))
+tumor.obj <- readRDS(file.path(params$output_dir,"seurat_tumor_ucell.rds"))
+```
+
+## Functional enrichment
+### Annotation Lvl 2 tumor cells
+```{r gsea-dotplot-lvl2, fig.width=4.3}
+fm_list <- readRDS(file.path(file.path(params$output_dir,"tumor-L2-sketch-findMarkers.rds")))
+gse_list <- readRDS(file.path(file.path(params$output_dir,"tumor-L2-sketch-findMarkers-gse_omnibus.rds")))
+
+i = names(gse_list)[1]
+use_data <- foreach(i = names(gse_list), .combine = rbind) %do% {
+  gse_list[[i]]$GSEA$signatures@result %>%
+    dplyr::select(ID, p.adjust, NES) %>% 
+    mutate(
+      cluster = i
+    )
+}
+
+use_data %>% 
+  # filter(ID %in% use_gsets) %>% 
+  ggplot(aes(x = cluster, y = ID, color = NES, size= -log10(p.adjust))) +
+  geom_point() +
+  scale_color_gradient(low = "blue", high = "red") +
+  labs(
+    x = '',
+    y = ''
+  ) +
+  theme_facet +
+  theme(
+    panel.grid = element_line(color = "grey80",
+                                  size = 0.1,
+                                  linetype = 2)
+  )
+
+  
+```
+
+### Deconvolution 1 tumor cells
+```{r gsea-dotplot-deconv1, fig.width=4.3}
+fm_list <- readRDS(file.path(file.path(params$output_dir,"tumor-DeconvolutionLabel1-sketch-findMarkers.rds")))
+gse_list <- readRDS(file.path(file.path(params$output_dir,"tumor-DeconvolutionLabel1-sketch-findMarkers-gse_omnibus.rds")))
+
+i = names(gse_list)[1]
+use_data <- foreach(i = names(gse_list), .combine = rbind) %do% {
+  gse_list[[i]]$GSEA$signatures@result %>%
+    dplyr::select(ID, p.adjust, NES) %>% 
+    mutate(
+      cluster = i
+    )
+}
+
+use_data %>% 
+  # filter(ID %in% use_gsets$term) %>% 
+  ggplot(aes(x = cluster, y = ID, color = NES, size= -log10(p.adjust))) +
+  geom_point() +
+  scale_color_gradient(low = "blue", high = "red") +
+  labs(
+    x = '',
+    y = ''
+  ) +
+  theme_facet +
+  theme(
+    panel.grid = element_line(color = "grey80",
+                                  size = 0.1,
+                                  linetype = 2)
+  )
+
+  
+```
+
+
+
+## Spatial plots
+```{r spatial-plots-conf, fig.asp = 1.2, fig.width = 7.2}
+# merged.object <- tumor.obj
+MetaData.merged <- merged.object[[]]
+full.umap <- Embeddings(merged.object, reduction = "full.umap")
+MetaData.merged <- cbind(
+  MetaData.merged,
+  full.umap[rownames(MetaData.merged), , drop = FALSE]
+)
+
+MetaData.merged$L2<-factor(MetaData.merged$L2,levels=sort(unique(MetaData.merged$L2)))
+LabelsL2<-MetaData.merged %>% group_by(L2) %>%
+  summarise(X=median(fullumap_1),Y=median(fullumap_2))
+LabelsL1<-MetaData.merged %>% group_by(L1) %>%
+  summarise(X=median(fullumap_1),Y=median(fullumap_2))
+
+
+# Create color palettes
+MetaData.merged$L1<-factor(MetaData.merged$L1,levels=sort(unique(MetaData.merged$L1)))
+ColsL1<-paletteer::paletteer_d("ggsci::category10_d3")[1:length(levels(MetaData.merged$L1))]
+names(ColsL1)<-levels(MetaData.merged$L1)
+ColsL1["T cells"]<-"#8C564BFF"
+ColsL1["Neuronal"]<-"#7F7F7FFF"
+
+MetaData.merged$L2<-factor(MetaData.merged$L2,levels=sort(unique(MetaData.merged$L2)))
+ColsL2<-paletteer::paletteer_d("ggsci::default_igv")[1:length(levels(MetaData.merged$L2))]
+names(ColsL2)<-levels(MetaData.merged$L2)
+
+
+# Add UCell scores for tumor cells
+ucell_scores <- tumor.obj[[]] %>% dplyr::select(ends_with("UCell")) %>% 
+  rownames_to_column('cell')
+MetaData.merged <- MetaData.merged %>% 
+  rownames_to_column('cell') %>% 
+  left_join(ucell_scores, by = 'cell') %>% 
+  column_to_rownames('cell')
+
+# SpatialPlots
+
+MetaData.merged$Patient <- sub(
+  "^.*_(P1CRC|P2CRC|P5CRC)$",
+  "\\1",
+  rownames(MetaData.merged)
+)
+BarcodeDataList<-split(MetaData.merged,MetaData.merged$Patient)
+```
+
+### Tumor annotation and deconvolution
+```{r spatial-plots-annot, fig.asp = 1.2, fig.width = 7.2}
+Patient <- 'P1CRC'
+PID <- 'P1'
+for(PID in c("P1","P2","P5")){
+  Patient <- paste0(PID,'CRC')
+  BarcodeData <- BarcodeDataList[[Patient]]
+  
+  cat("#### Patient", PID, "\n\n")
+  DF<-GenerateSampleData(file.path(st_dir, paste0("Visium_HD_Human_Colon_Cancer_",PID)))$bcs
+  
+  DF$Level1<-BarcodeData$L1[match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+  DF$Level1<-factor(DF$Level1,levels = sort(unique(DF$Level1)))
+  
+  DF$Level2<-BarcodeData$L2[match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+  DF$Level2<-factor(DF$Level2,levels = sort(unique(DF$Level2)))
+
+  DF$DeconvolutionClass<-BarcodeData$DeconvolutionClass[match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+  DF$DeconvolutionL1<-BarcodeData$DeconvolutionLabel1[match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+  DF$DeconvolutionL1<-factor(DF$DeconvolutionL1,levels = sort(unique(DF$DeconvolutionL1)))
+  
+  DF$nCount_RNA<-BarcodeData$nCount_RNA[match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+  DF$nFeature_RNA<-BarcodeData$nFeature_RNA[match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+
+  ucell_cols <- BarcodeData %>% dplyr::select(ends_with("UCell")) %>% colnames
+  for(i in ucell_cols) {
+    DF[[i]] <- BarcodeData[[i]][match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+  }
+  
+  use_palette <- ColorsExtra()[ColorsExtra() %>% names() %>% grep("Tumor",.,value = TRUE)]
+  
+  PlotA<-DF  %>% filter(tissue==1) %>% 
+    ggplot(aes(x = imagecol_scaled, y = -imagerow_scaled,color=Level2)) +
+    geom_scattermore(pointsize = 3,pixels = rep(2000,2))+
+    coord_cartesian(expand = FALSE) +
+    xlab("") +
+    ylab("") +
+    theme_set(theme_bw(base_size = 10))+
+    theme_minimal() +
+    theme(axis.text = element_blank(),
+          panel.grid.minor = element_blank(),
+          panel.grid.major = element_blank())+
+    scale_color_manual(values=ColorsExtra())+
+    labs(color="Level 2")+
+    ggtitle("")
+  
+  
+  PlotA_tumor<-DF  %>% filter(tissue==1 & grepl("Tumor", Level2)) %>% 
+    ggplot(aes(x = imagecol_scaled, y = -imagerow_scaled,color=Level2)) +
+    geom_scattermore(pointsize = 3,pixels = rep(2000,2))+
+    coord_cartesian(expand = FALSE) +
+    xlab("") +
+    ylab("") +
+    theme_set(theme_bw(base_size = 10))+
+    theme_minimal() +
+    theme(axis.text = element_blank(),
+          panel.grid.minor = element_blank(),
+          panel.grid.major = element_blank())+
+    scale_color_manual(values=ColorsExtra())+
+    labs(color="Level 2")+
+    ggtitle("")
+  
+  PlotB<-DF  %>% filter(tissue==1 & DeconvolutionClass == "singlet" ) %>% 
+    ggplot(aes(x = imagecol_scaled, y = -imagerow_scaled,color=DeconvolutionL1)) +
+    geom_scattermore(pointsize = 3,pixels = rep(2000,2))+
+    coord_cartesian(expand = FALSE) +
+    xlab("") +
+    ylab("") +
+    theme_set(theme_bw(base_size = 10))+
+    theme_minimal() +
+    theme(axis.text = element_blank(),
+          panel.grid.minor = element_blank(),
+          panel.grid.major = element_blank())+
+    scale_color_manual(values=ColorPalette())+
+    labs(color="Deconvolution")+
+    ggtitle("")
+  
+  PlotB_tumor<-DF  %>% filter(tissue==1 & DeconvolutionClass == "singlet" & grepl("Tumor", DeconvolutionL1)) %>% 
+    ggplot(aes(x = imagecol_scaled, y = -imagerow_scaled,color=DeconvolutionL1)) +
+    geom_scattermore(pointsize = 3,pixels = rep(2000,2))+
+    coord_cartesian(expand = FALSE) +
+    xlab("") +
+    ylab("") +
+    theme_set(theme_bw(base_size = 10))+
+    theme_minimal() +
+    theme(axis.text = element_blank(),
+          panel.grid.minor = element_blank(),
+          panel.grid.major = element_blank())+
+    scale_color_manual(values=ColorPalette())+
+    labs(color="Deconvolution")+
+    ggtitle("")
+  
+  cat("##### Annotation (Tumor)\n\n")
+  print(PlotA/PlotA_tumor)
+  cat("\n\n")
+  cat("##### Deconvolution (Tumor)\n\n")
+  print(PlotB/PlotB_tumor)
+  cat("\n\n")
+}
+
+
+```
+
+
+
+### Signature scores annotation and deconvolution
+```{r spatial-plots-signature_scores, fig.asp = 1.4, fig.width = 9.2}
+Patient <- 'P1CRC'
+PID <- 'P1'
+for(PID in c("P1","P2","P5")){
+  Patient <- paste0(PID,'CRC')
+  BarcodeData <- BarcodeDataList[[Patient]]
+  
+  cat("#### Patient", PID, "\n\n")
+  DF<-GenerateSampleData(file.path(st_dir, paste0("Visium_HD_Human_Colon_Cancer_",PID)))$bcs
+
+  DF$Level1<-BarcodeData$L1[match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+  DF$Level1<-factor(DF$Level1,levels = sort(unique(DF$Level1)))
+
+  DF$Level2<-BarcodeData$L2[match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+  DF$Level2<-factor(DF$Level2,levels = sort(unique(DF$Level2)))
+
+  DF$DeconvolutionClass<-BarcodeData$DeconvolutionClass[match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+  DF$DeconvolutionL1<-BarcodeData$DeconvolutionLabel1[match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+  DF$DeconvolutionL1<-factor(DF$DeconvolutionL1,levels = sort(unique(DF$DeconvolutionL1)))
+
+  DF$nCount_RNA<-BarcodeData$nCount_RNA[match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+  DF$nFeature_RNA<-BarcodeData$nFeature_RNA[match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+
+  # Add signature scores columns to data.frame
+  ucell_cols <- BarcodeData %>% dplyr::select(ends_with("UCell")) %>% colnames
+  for(i in ucell_cols) {
+    DF[[i]] <- BarcodeData[[i]][match(paste0(DF$barcode,paste0("_",Patient)),rownames(BarcodeData))]
+  }
+  
+  use_palette <- ColorsExtra()[ColorsExtra() %>% names() %>% grep("Tumor",.,value = TRUE)]
+  
+  PlotA_tumor<-DF  %>% filter(tissue==1 & grepl("Tumor", Level2)) %>% 
+    ggplot(aes(x = imagecol_scaled, y = -imagerow_scaled,color=Level2)) +
+    geom_scattermore(pointsize = 3,pixels = rep(2000,2))+
+    coord_cartesian(expand = FALSE) +
+    xlab("") +
+    ylab("") +
+    theme_set(theme_bw(base_size = 10))+
+    theme_minimal() +
+    theme(axis.text = element_blank(),
+          panel.grid.minor = element_blank(),
+          panel.grid.major = element_blank())+
+    scale_color_manual(values=ColorsExtra())+
+    labs(color="Level 2")+
+    ggtitle("")
+  
+  PlotB_tumor<-DF  %>% filter(tissue==1 & DeconvolutionClass == "singlet" & grepl("Tumor", DeconvolutionL1)) %>% 
+    ggplot(aes(x = imagecol_scaled, y = -imagerow_scaled,color=DeconvolutionL1)) +
+    geom_scattermore(pointsize = 3,pixels = rep(2000,2))+
+    coord_cartesian(expand = FALSE) +
+    xlab("") +
+    ylab("") +
+    theme_set(theme_bw(base_size = 10))+
+    theme_minimal() +
+    theme(axis.text = element_blank(),
+          panel.grid.minor = element_blank(),
+          panel.grid.major = element_blank())+
+    scale_color_manual(values=ColorPalette())+
+    labs(color="Deconvolution")+
+    ggtitle("")
+  
+  plots_ucell <- foreach(i = ucell_cols) %do% {
+    DF  %>% filter(tissue==1 & DeconvolutionClass == "singlet" ) %>% 
+      ggplot(aes(x = imagecol_scaled, y = -imagerow_scaled,color=.data[[i]])) +
+      geom_scattermore(pointsize = 4,pixels = rep(2000,2))+
+      coord_cartesian(expand = FALSE) +
+      xlab("") +
+      ylab("") +
+      theme_set(theme_bw(base_size = 10))+
+      theme_minimal() +
+      theme(axis.text = element_blank(),
+            panel.grid.minor = element_blank(),
+            panel.grid.major = element_blank(),
+            title = element_text(size = 4),
+            legend.title = element_text(size = 10)
+            )+
+      scale_color_gradient(low="lightgrey",high="red")+
+      labs(color='score')+
+      ggtitle(gsub("_", " ", i) %>% gsub("\\.", " ", .) %>% gsub(" UCell", " ", .))
+  }
+
+  res_plots <- c(PlotA_tumor, PlotB_tumor, plots_ucell)
+  print(patchwork::wrap_plots(res_plots, ncol = 3))
+  cat("\n\n")
+}
+
+
+```
+

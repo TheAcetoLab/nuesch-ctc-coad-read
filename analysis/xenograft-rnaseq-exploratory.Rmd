@@ -247,6 +247,55 @@ names(ann_colors) <- ann_vars
 ann_colors <- compact(ann_colors)
 ```
 
+
+## Quality control metrics
+```{r qc-metrics-table}
+add_stats <- read_csv('./data/rnaseq/xenograft_quality_control_metrics.csv') %>% 
+  mutate(
+    mapped_reads = `STAR: Uniquely mapped` + `STAR: Mapped to multiple loci`,
+    star_total = `STAR: Uniquely mapped` + `STAR: Mapped to multiple loci` + `STAR: Unmapped: too many mismatches` + `STAR: Unmapped: too short` + `STAR: Unmapped: other`,
+    `STAR: Mapping rate (%)` = 100*mapped_reads / star_total
+  ) %>% 
+  dplyr::select(
+    sample_alias,
+    `STAR: Mapping rate (%)`,
+    `STAR: Uniquely mapped`,
+    `STAR: Mapped to multiple loci`,
+    `FeatureCounts: Assigned`
+  ) %>% 
+  dplyr::rename(
+    `FeatureCounts: Assigned(%)` = `FeatureCounts: Assigned`
+  )
+qc_table <- colData(se) %>% 
+  data.frame %>% 
+  dplyr::select(sample_alias, 
+         donor, 
+         Disambiguate_mqc_generalstats_disambiguate_species_a,
+         sum,
+         detected, 
+         subsets_Mito_percent) %>% 
+  left_join(add_stats, by = c('sample_alias' = 'sample_alias')) %>% 
+  dplyr::rename(
+    `Disambiguate: reads_assigned_to_human` = Disambiguate_mqc_generalstats_disambiguate_species_a,
+    `Total counts` = sum,
+    `Detected genes` = detected,
+    `Mitochondrial %` = subsets_Mito_percent
+  )
+
+qc_table %>% 
+  datatable(
+    rownames = FALSE,
+    extensions = c('Buttons', 'Scroller'),
+    options = list(
+      dom = 'Bfrtip',
+      buttons = c('copy', 'csv', 'excel', 'pdf', 'print'),
+      scrollX = TRUE,
+      scrollY = 400,
+      scroller = TRUE
+    )
+  )
+```
+
 ## PCA
 ```{r pca-conf}
 use_rows <- hvg
